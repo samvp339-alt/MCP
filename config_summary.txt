@@ -1,0 +1,82 @@
+my-mcp-server 設定一覧
+作成日: 2026-11-28
+対象: C:\work\MCP
+
+======================================================================
+1. プロジェクト情報 (pyproject.toml)
+======================================================================
+名前            : my-mcp-server
+バージョン      : 0.1.0
+説明            : Python製 MCP サーバのひな形
+Python 要件     : >=3.10
+使用 Python     : 3.15 (.python-version)
+ビルド          : hatchling（パッケージ対象: src, config）
+起動コマンド    : my-mcp-server -> src.server:main
+
+依存パッケージ:
+  - mcp[cli] >=2.3,<3   (ロック済み: mcp 2.3.0)
+  - python-dotenv >=1.0 (ロック済み: 1.2.4)
+
+開発用依存 (extra: dev):
+  - pytest >=8
+  - pytest-asyncio >=0.23
+
+pytest 設定:
+  - asyncio_mode = auto
+  - asyncio_default_fixture_loop_scope = function
+  - testpaths = tests
+
+======================================================================
+2. 実行時設定 (config/settings.py)
+======================================================================
+読み込み元: 環境変数 → プロジェクト直下の .env（既存の環境変数は上書きしない）
+現状: .env は存在しないため、すべて既定値で動作
+
+項目              環境変数           既定値 / 現在値
+----------------  -----------------  ----------------
+server_name       MCP_SERVER_NAME    my-mcp-server
+version           (固定)             0.1.0
+log_level         LOG_LEVEL          INFO
+transport         MCP_TRANSPORT      stdio  (stdio / streamable-http)
+example_api_key   EXAMPLE_API_KEY    未設定
+
+======================================================================
+3. MCP サーバ構成 (src/server.py)
+======================================================================
+実装        : MCP Python SDK v2 の MCPServer
+instructions: サンプルの MCP サーバです。足し算・現在時刻の取得などができます。
+
+ツール (src/tools/__init__.py):
+  - add(a: int, b: int) -> int   2つの整数を足し算する
+  - now() -> str                  現在のローカル日時を ISO 8601 形式で返す
+
+リソース:
+  - info://server        サーバ名とバージョンを返す
+  - greeting://{name}    挨拶文を返す（テンプレートリソース）
+
+プロンプト:
+  - review_code(code)    コードレビューを依頼するプロンプト
+
+======================================================================
+4. ロギング (src/utils/logger.py)
+======================================================================
+出力先      : stderr（stdio では stdout が通信路のため print() は使用禁止）
+レベル      : settings.log_level（現在 INFO）
+フォーマット: %(asctime)s [%(levelname)s] %(name)s: %(message)s
+
+======================================================================
+5. クライアント登録 (.mcp.json)
+======================================================================
+Claude Code（プロジェクトスコープ）:
+  サーバ名 : my-mcp-server
+  command  : uv
+  args     : --directory C:\work\MCP run my-mcp-server
+  状態     : 接続確認済み（add(123, 456) = 579）
+
+======================================================================
+6. その他
+======================================================================
+.gitignore: .venv/, __pycache__/, *.py[cod], *.egg-info/, dist/, build/,
+            .pytest_cache/, *.pyc, .env
+テスト    : tests/test_tools.py
+依存一覧  : requirements.txt（uv export で生成、pip 互換用）
