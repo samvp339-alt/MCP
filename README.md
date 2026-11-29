@@ -49,7 +49,20 @@ uv run mcp dev src/server.py           # MCP Inspector で動作確認（Node.js
 uv run pytest                          # テスト
 ```
 
+## GitHub Copilot（VS Code）に登録
+
+`.vscode/mcp.json` に登録済みです。このフォルダを VS Code で開くと読み込まれます。
+
+1. Copilot Chat を **Agent** モードにする
+2. 初回は `.vscode/mcp.json` を開き、`my-mcp-server` の上に出る **Start** を押す（信頼の確認が出たら許可）
+3. チャット欄のツールボタンで `cnc_read_alarms` などが選択されていることを確認する
+
+コードを変更したら、同じ場所の **Restart** でサーバを再起動してください。
+CNC ツールを使うには、CNC データ収集ツール（下記）を先に起動しておく必要があります。
+
 ## Claude Code に登録
+
+プロジェクト直下の `.mcp.json` に登録済みです。手動で登録する場合:
 
 ```powershell
 claude mcp add my-mcp-server -- uv --directory C:\work\MCP run my-mcp-server

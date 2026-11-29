@@ -120,13 +120,20 @@ instructions: src/server.py の INSTRUCTIONS。ツール選択のガイドとし
 フォーマット: %(asctime)s [%(levelname)s] %(name)s: %(message)s
 
 ======================================================================
-5. クライアント登録 (.mcp.json)
+5. クライアント登録
 ======================================================================
-Claude Code（プロジェクトスコープ）:
+GitHub Copilot / VS Code (.vscode/mcp.json):
+  サーバ名 : my-mcp-server
+  type     : stdio
+  command  : uv
+  args     : --directory ${workspaceFolder} run my-mcp-server
+  状態     : 作成済み。Copilot からの呼び出しは未確認
+
+Claude Code (.mcp.json、プロジェクトスコープ):
   サーバ名 : my-mcp-server
   command  : uv
   args     : --directory C:\work\MCP run my-mcp-server
-  状態     : 接続確認済み（add(123, 456) = 579）
+  状態     : 接続確認済み（cnc_read_* 3 ツールを fake データで確認）
 
 ======================================================================
 6. その他

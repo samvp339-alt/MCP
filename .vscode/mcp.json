@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "my-mcp-server": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["--directory", "${workspaceFolder}", "run", "my-mcp-server"]
+    }
+  }
+}
