@@ -59,21 +59,24 @@ CNC データ収集ツール (cnc_collector) の設定 ※.env は読まない�
 3. MCP サーバ構成 (src/server.py)
 ======================================================================
 実装        : MCP Python SDK v2 の MCPServer
-instructions: CNC からデータを読み取るサーバである旨と各ツールの説明（読み取り専用、
-              source が fake ならダミーデータ）
+instructions: src/server.py の INSTRUCTIONS。ツール選択のガイドとして以下を記載
+              - 質問の種類ごとに使うツール（漠然とした質問はアラーム＋主軸の両方）
+              - 結果の扱い（source=fake はダミーと明示、アラーム 0 件の答え方、
+                収集ツール未起動時はユーザーに起動を依頼）
+              - できないこと（書き込み、履歴・プログラム等の読み取り、
+                信号名→アドレス変換）は呼ばずに未対応と答える
 
-ツール (src/tools/__init__.py):
-  - add(a: int, b: int) -> int   2つの整数を足し算する
-  - now() -> str                  現在のローカル日時を ISO 8601 形式で返す
+ツール (src/tools/cnc.py)  ※サンプルの add / now は削除済み
+  すべて読み取り専用 (readOnlyHint=true, destructiveHint=false, openWorldHint=true)
+  ツール名は cnc_ で始める。説明文に「使う場面」「返す内容」「使わない場面」を書く
 
-CNC ツール (src/tools/cnc.py)  ※すべて読み取り専用 (readOnlyHint=true)
-  - read_alarms()                          現在発生中のアラーム一覧
-  - read_spindle_speed()                   各主軸の実回転数 [min^-1]
-  - read_pmc(address, count=1,             PMC アドレスの値を連続読み取り
-             data_type=byte)               address 例: R100 / X8 / D0
-                                           対応種別: G F Y X A R T K C D E
-                                           data_type: byte / word / long
-                                           count: 1〜100
+  ツール名                  表示名 (title)
+  - cnc_read_alarms         CNC アラーム読み取り     現在発生中のアラーム一覧
+  - cnc_read_spindle_speed  CNC 主軸回転数読み取り   各主軸の実回転数 [min^-1]
+  - cnc_read_pmc            CNC PMC 読み取り         PMC アドレスの値を連続読み取り
+      address 例: R100 / X8 / D0（対応種別: G F Y X A R T K C D E）
+      ビット指定（X8.4）は不可。指定するとバイトで読む方法をエラーで案内する
+      data_type: byte / word / long、count: 1〜100
   排他制御: threading.Lock で収集処理の呼び出しを直列化
   エラー  : CncError / 入力エラーは ToolError (isError=true) で返す
 
@@ -106,12 +109,8 @@ CNC ツール (src/tools/cnc.py)  ※すべて読み取り専用 (readOnlyHint=t
                  応答形式: {"error": {"code": "...", "message": "..."}}
   - __main__.py  起動処理（argparse）。127.0.0.1 以外で待ち受けると警告
 
-リソース:
-  - info://server        サーバ名とバージョンを返す
-  - greeting://{name}    挨拶文を返す（テンプレートリソース）
-
-プロンプト:
-  - review_code(code)    コードレビューを依頼するプロンプト
+リソース / プロンプト: なし（サンプルの info://server, greeting://{name},
+                       review_code は削除済み）
 
 ======================================================================
 4. ロギング (src/utils/logger.py)
@@ -135,5 +134,5 @@ Claude Code（プロジェクトスコープ）:
 .gitignore: .venv/, __pycache__/, *.py[cod], *.egg-info/, dist/, build/,
             .pytest_cache/, *.pyc, .env, *.dll
 テスト    : tests/test_tools.py, test_cnc_tools.py, test_cnc_collector.py,
-            test_http_collector.py（計 40 件）
+            test_http_collector.py（計 41 件）
 依存一覧  : requirements.txt（uv export で生成、pip 互換用）

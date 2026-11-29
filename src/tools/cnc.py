@@ -7,7 +7,8 @@ FOCAS のハンドルはスレッド間で共有できないため、ロック�
 
 import threading
 from collections.abc import Callable
-from typing import Annotated, TypeVar
+from dataclasses import dataclass
+from typing import Annotated, Any, TypeVar
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
@@ -70,40 +71,72 @@ def _run(name: str, fn: Callable[[CncCollector], T]) -> tuple[T, str]:
 # ---------------------------------------------------------------------------
 
 
-def read_alarms() -> AlarmResult:
-    """CNC で現在発生中のアラームを読み取る。
+def cnc_read_alarms() -> AlarmResult:
+    """CNC で今発生しているアラーム（alarm・エラー・異常）の一覧を読み取る。
 
-    アラームがなければ count=0 で空のリストを返す。
+    使う場面: 「機械が止まった」「アラーム／エラーが出ている」「異常はないか」
+    「アラームの原因は」など、CNC の異常や停止の理由を聞かれたとき。
+    「機械の状態は？」のような漠然とした質問でも最初に使う。
+
+    返す内容: アラームごとの種別（PS, SV, OT など）、番号、コード（例: PS0010）、
+    メッセージ、関係する軸の番号。アラームがなければ count=0。
+
+    使わない場面: 過去のアラーム履歴（未対応）。主軸の回転は cnc_read_spindle_speed、
+    PMC 信号は cnc_read_pmc を使う。
     """
-    alarms, source = _run("read_alarms", lambda c: c.read_alarms())
+    alarms, source = _run("cnc_read_alarms", lambda c: c.read_alarms())
     return AlarmResult(source=source, count=len(alarms), alarms=alarms)
 
 
-def read_spindle_speed() -> SpindleResult:
-    """CNC の各主軸の実回転数 [min^-1] を読み取る。"""
-    speeds, source = _run("read_spindle_speed", lambda c: c.read_spindle_speeds())
+def cnc_read_spindle_speed() -> SpindleResult:
+    """CNC の各主軸（スピンドル・spindle）の実回転数（rpm）を読み取る。
+
+    使う場面: 「主軸は回っているか」「スピンドルの回転数は」「rpm を知りたい」
+    「S 指令どおりに回っているか」など、主軸の回転状態を聞かれたとき。
+
+    返す内容: 主軸ごとの番号、名前（S1 など）、実回転数 actual_rpm
+    [min^-1 = rpm]。0 なら停止している。
+
+    注意: 返すのは実際の回転数で、プログラムの指令値（S コード）ではない。
+    主軸負荷・送り速度・オーバライドは未対応。
+    """
+    speeds, source = _run("cnc_read_spindle_speed", lambda c: c.read_spindle_speeds())
     spindles = [Spindle(number=i, name=name, actual_rpm=rpm) for i, (name, rpm) in enumerate(speeds, start=1)]
     return SpindleResult(source=source, spindles=spindles)
 
 
-def read_pmc(
+def cnc_read_pmc(
     address: Annotated[
         str,
-        Field(description="先頭アドレス。種別 + 番号で指定（例: R100, X8, D0）。対応種別: G F Y X A R T K C D E"),
+        Field(
+            description=(
+                "先頭アドレス。種別 + 番号で指定する（例: R100, X8, D0）。"
+                "対応種別: G F Y X A R T K C D E。"
+                "ビット指定（X8.4）は不可。ビットを知りたいときは X8 を指定して bits から読む"
+            )
+        ),
     ],
     count: Annotated[
         int,
-        Field(ge=1, le=PMC_MAX_COUNT, description=f"読み取る個数（1〜{PMC_MAX_COUNT}）"),
+        Field(ge=1, le=PMC_MAX_COUNT, description=f"読み取る個数（1〜{PMC_MAX_COUNT}）。1 つだけなら省略してよい"),
     ] = 1,
     data_type: Annotated[
         PmcDataType,
-        Field(description="読み取り単位。byte=1バイト, word=2バイト, long=4バイト"),
+        Field(description="読み取り単位。byte=1バイト（信号・ビットを見るとき）, word=2バイト, long=4バイト（数値データ）"),
     ] = PmcDataType.BYTE,
 ) -> PmcResult:
-    """CNC の PMC アドレスの値を連続して読み取る。
+    """CNC の PMC（ラダー・ladder・信号 signal）のアドレスの値を、指定した個数だけ連続して読み取る。
 
-    word / long の場合、アドレスは 2 / 4 ずつ進む（例: R100 から word で 3 個 → R100, R102, R104）。
-    各値には 2 進表記も付けるので、ビット（例: X8.4）の状態はそこから読み取れる。
+    使う場面: PMC 信号・ラダーの状態・内部リレーやデータテーブルの値を聞かれたとき
+    （例: 「X8.4 は ON か」「R100 の値は」「D0 から 10 個見せて」）。
+
+    ビットの読み方: X8.4 を知りたいときは address=X8 を byte で読み、
+    bits の右から 5 桁目（ビット 4）を見る。1 なら ON。
+
+    word / long の場合、アドレスは 2 / 4 ずつ進む（R100 から word で 3 個 → R100, R102, R104）。
+
+    使わない場面: 読むアドレスがわからないとき（信号名からアドレスへの変換は未対応）。
+    アドレスを推測で決めず、ユーザーに確認する。
     """
     try:
         start = PmcAddress.parse(address)
@@ -112,9 +145,9 @@ def read_pmc(
 
     last = start.number + count * data_type.size - 1
     if last > PMC_MAX_ADDRESS:
-        raise ToolError(f"読み取り範囲がアドレスの上限を超えています: {start.type}{last}")
+        raise ToolError(f"読み取り範囲がアドレスの上限（{PMC_MAX_ADDRESS}）を超えています: {start.type}{last}")
 
-    raw, source = _run("read_pmc", lambda c: c.read_pmc(start, data_type, count))
+    raw, source = _run("cnc_read_pmc", lambda c: c.read_pmc(start, data_type, count))
 
     width = data_type.size * 8
     values = [
@@ -128,4 +161,16 @@ def read_pmc(
     return PmcResult(source=source, start=str(start), data_type=data_type, values=values)
 
 
-CNC_TOOLS = [read_alarms, read_spindle_speed, read_pmc]
+@dataclass(frozen=True)
+class ToolSpec:
+    """登録するツールと、クライアントの画面に出す表示名。"""
+
+    fn: Callable[..., Any]
+    title: str
+
+
+CNC_TOOLS = [
+    ToolSpec(cnc_read_alarms, "CNC アラーム読み取り"),
+    ToolSpec(cnc_read_spindle_speed, "CNC 主軸回転数読み取り"),
+    ToolSpec(cnc_read_pmc, "CNC PMC 読み取り"),
+]

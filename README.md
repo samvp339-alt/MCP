@@ -1,6 +1,6 @@
 # my-mcp-server
 
-Python製 MCP サーバのひな形です（公式 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) v2 の `MCPServer` を使用）。
+FANUC CNC（CNC GUIDE / 実機）のアラーム・主軸回転数・PMC を読み取る MCP サーバです（公式 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) v2 の `MCPServer` を使用）。
 
 ## 構成
 
@@ -12,13 +12,15 @@ Python製 MCP サーバのひな形です（公式 [MCP Python SDK](https://gith
 ├── requirements.txt     # 依存関係（pip 互換用。uv export で生成）
 ├── .env.example         # 環境変数のテンプレート
 ├── src/
-│   ├── server.py        # MCP サーバのメインファイル（Resource / Prompt もここ）
-│   ├── tools/           # ツール（関数）の実装
-│   │   └── __init__.py  # ツール定義と register_tools()
+│   ├── server.py        # MCP サーバのメインファイル（instructions = ツールの使い分けガイド）
+│   ├── tools/
+│   │   ├── __init__.py  # register_tools()（表示名・読み取り専用の注釈を付けて登録）
+│   │   └── cnc.py       # CNC ツール（cnc_read_*）
+│   ├── cnc/             # 収集ツールとの接続部（HttpCollector / FakeCollector）
 │   └── utils/
 │       └── logger.py    # ロギング設定（stderr 出力）
+├── cnc_collector/       # CNC データ収集ツール（別プロセス・32bit Python）
 ├── tests/
-│   └── test_tools.py
 └── config/
     └── settings.py      # 環境変数 / .env から設定を読み込む
 ```
@@ -86,11 +88,11 @@ Fwlib32.dll は 32bit DLL のため、64bit の MCP サーバからは読み込�
 
 ### MCP ツール（すべて読み取り専用）
 
-| ツール | 内容 |
-|---|---|
-| `read_alarms` | 現在発生中のアラーム一覧 |
-| `read_spindle_speed` | 各主軸の実回転数 [min^-1] |
-| `read_pmc` | PMC アドレスの値（例: `address="R100", count=2, data_type="word"`） |
+| ツール | 表示名 | 内容 |
+|---|---|---|
+| `cnc_read_alarms` | CNC アラーム読み取り | 現在発生中のアラーム一覧 |
+| `cnc_read_spindle_speed` | CNC 主軸回転数読み取り | 各主軸の実回転数 [min^-1] |
+| `cnc_read_pmc` | CNC PMC 読み取り | PMC アドレスの値（例: `address="R100", count=2, data_type="word"`） |
 
 結果の `source` が `fake` の場合はダミーデータです。
 
@@ -129,10 +131,13 @@ MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_
 
 ## ツールの追加
 
-`src/tools/__init__.py` に関数を書いて `TOOLS` に加えるだけです。
-ツールが増えたら `src/tools/weather.py` のようにモジュールを分け、`__init__.py` で import して `TOOLS` に並べてください。
+1. `src/tools/cnc.py`（または新しいモジュール）に関数を書く。ツール名は関数名になるので `cnc_` で始める
+2. `ToolSpec(関数, "表示名")` を `CNC_TOOLS` に加える
+3. `src/server.py` の `INSTRUCTIONS`（ツールの使い分け・できないこと）を更新する
 
-型ヒントと docstring から入力スキーマが自動生成されます。
+型ヒントと docstring から入力スキーマと説明文が自動生成されます。
+説明文と引数の `description` は、Copilot などがツールを選ぶ唯一の手がかりです。
+「使う場面」「返す内容」「使わない場面」を必ず書いてください（`tests/test_tools.py` で確認しています）。
 
 ## 依存関係の追加
 

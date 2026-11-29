@@ -87,6 +87,7 @@ PMC_ADDRESS_TYPES: dict[str, int] = {
 PMC_MAX_ADDRESS = 65535  # FOCAS の pmc_rdpmcrng はアドレスが unsigned short
 
 _ADDRESS_RE = re.compile(r"^\s*([A-Za-z])\s*(\d{1,5})\s*$")
+_BIT_ADDRESS_RE = re.compile(r"^\s*([A-Za-z])\s*(\d{1,5})\.([0-7])\s*$")
 
 
 @dataclass(frozen=True)
@@ -100,6 +101,14 @@ class PmcAddress:
     def parse(cls, text: str) -> "PmcAddress":
         """"R100" のような文字列を解析する。不正なら ValueError。"""
         m = _ADDRESS_RE.match(text)
+        bit = _BIT_ADDRESS_RE.match(text)
+        if bit:
+            byte_adr = f"{bit.group(1).upper()}{bit.group(2)}"
+            n = int(bit.group(3))
+            raise ValueError(
+                f"ビット単位の指定（{text.strip()}）には対応していません。"
+                f"address={byte_adr} を byte で読み、bits の右から {n + 1} 桁目（ビット {n}）を見てください"
+            )
         if not m:
             raise ValueError(f"PMC アドレスの形式が不正です: {text!r}（例: R100, X8, D0）")
         adr_type = m.group(1).upper()
