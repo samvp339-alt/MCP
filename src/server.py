@@ -15,7 +15,13 @@ logger = get_logger(__name__)
 mcp = MCPServer(
     settings.server_name,
     version=settings.version,
-    instructions="サンプルの MCP サーバです。足し算・現在時刻の取得などができます。",
+    instructions=(
+        "CNC（FANUC CNC GUIDE / 実機）からデータを読み取る MCP サーバです。"
+        "read_alarms で現在のアラーム、read_spindle_speed で主軸の実回転数、"
+        "read_pmc で PMC アドレス（例: R100, X8）の値を読み取れます。"
+        "すべて読み取り専用で、CNC への書き込みはできません。"
+        "結果の source が fake の場合はダミーデータです。"
+    ),
 )
 
 register_tools(mcp)

@@ -23,5 +23,11 @@ class Settings:
     transport: str = os.getenv("MCP_TRANSPORT", "stdio")
     example_api_key: str | None = os.getenv("EXAMPLE_API_KEY") or None
 
+    # CNC 接続
+    cnc_collector: str = os.getenv("CNC_COLLECTOR", "fake").lower()  # fake / focas
+    cnc_host: str = os.getenv("CNC_HOST", "127.0.0.1")
+    cnc_port: int = int(os.getenv("CNC_PORT", "8193"))
+    cnc_timeout: int = int(os.getenv("CNC_TIMEOUT", "10"))
+
 
 settings = Settings()

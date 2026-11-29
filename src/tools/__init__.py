@@ -12,6 +12,9 @@ from datetime import datetime
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
+
+from src.tools.cnc import CNC_TOOLS
 
 
 def add(a: int, b: int) -> int:
@@ -36,6 +39,11 @@ TOOLS: list[Callable[..., Any]] = [
 
 
 def register_tools(mcp: MCPServer) -> None:
-    """TOOLS に並べた関数をすべてサーバに登録する。"""
+    """TOOLS と CNC_TOOLS に並べた関数をすべてサーバに登録する。"""
     for fn in TOOLS:
         mcp.add_tool(fn)
+
+    # CNC ツールはすべて読み取り専用。外部機器（CNC）にアクセスする
+    cnc_annotations = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
+    for fn in CNC_TOOLS:
+        mcp.add_tool(fn, annotations=cnc_annotations)

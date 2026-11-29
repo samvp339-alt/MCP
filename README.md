@@ -68,6 +68,17 @@ claude mcp add my-mcp-server -- uv --directory C:\work\MCP run my-mcp-server
 }
 ```
 
+## CNC ツール（仮実装）
+
+| ツール | 内容 |
+|---|---|
+| `read_alarms` | 現在発生中のアラーム一覧 |
+| `read_spindle_speed` | 各主軸の実回転数 [min^-1] |
+| `read_pmc` | PMC アドレスの値（例: `address="R100", count=2, data_type="word"`） |
+
+すべて読み取り専用です。収集処理は `CNC_COLLECTOR` で切り替えます（現在は `fake` のみ実装、ダミーデータを返す）。
+FOCAS 経由の実装は `src/cnc/collector.py` の `CncCollector` プロトコルに沿って追加してください。
+
 ## ツールの追加
 
 `src/tools/__init__.py` に関数を書いて `TOOLS` に加えるだけです。
