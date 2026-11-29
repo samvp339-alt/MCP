@@ -7,3 +7,5 @@ build/
 .pytest_cache/
 *.pyc
 .env
+# FOCAS2 ライブラリ（FANUC の配布物。リポジトリに含めない）
+*.dll

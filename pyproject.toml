@@ -29,3 +29,4 @@ packages = ["src", "config"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+pythonpath = ["."]  # cnc_collector（別プログラム）をテストから import するため

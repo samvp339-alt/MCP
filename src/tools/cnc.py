@@ -41,7 +41,7 @@ def get_collector() -> CncCollector:
     global _collector
     if _collector is None:
         _collector = create_collector()
-        logger.info("CNC collector: %s (%s:%s)", _collector.source, settings.cnc_host, settings.cnc_port)
+        logger.info("CNC collector: %s (%s)", type(_collector).__name__, settings.collector_url)
     return _collector
 
 
@@ -51,16 +51,18 @@ def set_collector(collector: CncCollector | None) -> None:
     _collector = collector
 
 
-def _run(name: str, fn: Callable[[CncCollector], T]) -> T:
-    """排他制御付きで収集処理を呼び、CncError を ToolError に変換する。"""
+def _run(name: str, fn: Callable[[CncCollector], T]) -> tuple[T, str]:
+    """排他制御付きで収集処理を呼び、(結果, 取得元) を返す。CncError は ToolError に変換する。"""
     with _lock:
         try:
-            result = fn(get_collector())
+            collector = get_collector()
+            result = fn(collector)
+            source = collector.source  # ロック内で読む（HttpCollector は応答ごとに更新されるため）
         except CncError as e:
             logger.warning("%s failed: %s", name, e)
             raise ToolError(f"CNC からの読み取りに失敗しました: {e}") from e
-    logger.info("%s ok", name)
-    return result
+    logger.info("%s ok (source=%s)", name, source)
+    return result, source
 
 
 # ---------------------------------------------------------------------------
@@ -73,15 +75,15 @@ def read_alarms() -> AlarmResult:
 
     アラームがなければ count=0 で空のリストを返す。
     """
-    alarms = _run("read_alarms", lambda c: c.read_alarms())
-    return AlarmResult(source=get_collector().source, count=len(alarms), alarms=alarms)
+    alarms, source = _run("read_alarms", lambda c: c.read_alarms())
+    return AlarmResult(source=source, count=len(alarms), alarms=alarms)
 
 
 def read_spindle_speed() -> SpindleResult:
     """CNC の各主軸の実回転数 [min^-1] を読み取る。"""
-    speeds = _run("read_spindle_speed", lambda c: c.read_spindle_speeds())
+    speeds, source = _run("read_spindle_speed", lambda c: c.read_spindle_speeds())
     spindles = [Spindle(number=i, name=name, actual_rpm=rpm) for i, (name, rpm) in enumerate(speeds, start=1)]
-    return SpindleResult(source=get_collector().source, spindles=spindles)
+    return SpindleResult(source=source, spindles=spindles)
 
 
 def read_pmc(
@@ -112,7 +114,7 @@ def read_pmc(
     if last > PMC_MAX_ADDRESS:
         raise ToolError(f"読み取り範囲がアドレスの上限を超えています: {start.type}{last}")
 
-    raw = _run("read_pmc", lambda c: c.read_pmc(start, data_type, count))
+    raw, source = _run("read_pmc", lambda c: c.read_pmc(start, data_type, count))
 
     width = data_type.size * 8
     values = [
@@ -123,7 +125,7 @@ def read_pmc(
         )
         for i, v in enumerate(raw)
     ]
-    return PmcResult(source=get_collector().source, start=str(start), data_type=data_type, values=values)
+    return PmcResult(source=source, start=str(start), data_type=data_type, values=values)
 
 
 CNC_TOOLS = [read_alarms, read_spindle_speed, read_pmc]

@@ -39,10 +39,21 @@ version           (固定)             0.1.0
 log_level         LOG_LEVEL          INFO
 transport         MCP_TRANSPORT      stdio  (stdio / streamable-http)
 example_api_key   EXAMPLE_API_KEY    未設定
-cnc_collector     CNC_COLLECTOR      fake   (fake / focas ※focas は未実装)
-cnc_host          CNC_HOST           127.0.0.1
-cnc_port          CNC_PORT           8193
-cnc_timeout       CNC_TIMEOUT        10 [秒]
+cnc_collector     CNC_COLLECTOR      http   (http = 収集ツールを HTTP で呼ぶ / fake = ダミー)
+collector_url     COLLECTOR_URL      http://127.0.0.1:8800
+collector_timeout COLLECTOR_TIMEOUT  15 [秒]（収集ツールの CNC_TIMEOUT より長くする）
+
+CNC データ収集ツール (cnc_collector) の設定 ※.env は読まない。環境変数またはオプションで指定
+オプション      環境変数            既定値
+--------------  ------------------  ----------------
+--host          COLLECTOR_HOST      127.0.0.1
+--port          COLLECTOR_PORT      8800
+--backend       COLLECTOR_BACKEND   focas   (focas / fake)
+--dll           FOCAS_DLL_PATH      Fwlib32.dll
+--cnc-host      CNC_HOST            127.0.0.1
+--cnc-port      CNC_PORT            8193
+--cnc-timeout   CNC_TIMEOUT         10 [秒]
+--log-level     LOG_LEVEL           INFO
 
 ======================================================================
 3. MCP サーバ構成 (src/server.py)
@@ -66,11 +77,34 @@ CNC ツール (src/tools/cnc.py)  ※すべて読み取り専用 (readOnlyHint=t
   排他制御: threading.Lock で収集処理の呼び出しを直列化
   エラー  : CncError / 入力エラーは ToolError (isError=true) で返す
 
-収集処理 (src/cnc/)
-  - collector.py  CncCollector（インターフェース）、FakeCollector（仮実装）、
+収集処理との接続部 (src/cnc/)
+  - collector.py  CncCollector（インターフェース）
+                  HttpCollector（収集ツールをローカル HTTP で呼ぶ。標準ライブラリの urllib）
+                  FakeCollector（MCP 単体で動かすダミー）
                   create_collector()（CNC_COLLECTOR で切り替え）
   - models.py     Alarm / Spindle / PmcAddress / PmcValue などのデータモデル
-  - FOCAS 実装 (FocasCollector) は未実装
+  - PMC アドレス上限: 65535（FOCAS の pmc_rdpmcrng が unsigned short のため）
+
+======================================================================
+3-2. CNC データ収集ツール (cnc_collector/)  ※MCP サーバとは別プロセス
+======================================================================
+構成: MCP サーバ(64bit) --HTTP--> 収集ツール(32bit Python) --FOCAS2--> CNC GUIDE
+理由: Fwlib32.dll は 32bit DLL のため 64bit の MCP サーバから読み込めない
+依存: 標準ライブラリのみ（32bit 環境にパッケージ不要）
+起動: python -m cnc_collector --backend focas --dll <Fwlib32.dll のパス>
+
+  - focas.py     Fwlib32.dll の ctypes バインディング（__stdcall / WinDLL）
+                 cnc_allclibhndl3 / cnc_freelibhndl / cnc_rdalmmsg2 /
+                 cnc_rdspdlname / cnc_acts2 / pmc_rdpmcrng
+                 ※実 DLL・CNC GUIDE での動作確認は未実施
+  - backends.py  FocasBackend（接続ハンドルを再利用。EW_SOCKET/EW_HANDLE 時は
+                 1 回だけ再接続）、FakeBackend（ダミー）
+  - api.py       HTTP API（シングルスレッドで 1 件ずつ処理）
+                   GET /health, /alarms, /spindles,
+                   /pmc?type=R&start=100&data_type=byte&count=1
+                 エラー: 400 入力 / 404 パス / 502 CNC 読み取り / 500 想定外
+                 応答形式: {"error": {"code": "...", "message": "..."}}
+  - __main__.py  起動処理（argparse）。127.0.0.1 以外で待ち受けると警告
 
 リソース:
   - info://server        サーバ名とバージョンを返す
@@ -99,6 +133,7 @@ Claude Code（プロジェクトスコープ）:
 6. その他
 ======================================================================
 .gitignore: .venv/, __pycache__/, *.py[cod], *.egg-info/, dist/, build/,
-            .pytest_cache/, *.pyc, .env
-テスト    : tests/test_tools.py, tests/test_cnc_tools.py（計 18 件）
+            .pytest_cache/, *.pyc, .env, *.dll
+テスト    : tests/test_tools.py, test_cnc_tools.py, test_cnc_collector.py,
+            test_http_collector.py（計 40 件）
 依存一覧  : requirements.txt（uv export で生成、pip 互換用）

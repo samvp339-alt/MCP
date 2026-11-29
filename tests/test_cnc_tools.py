@@ -45,7 +45,7 @@ async def test_read_alarms(fake):
     assert data["source"] == "fake"
     assert data["count"] == 2
     assert data["alarms"][0]["code"] == "PS0010"
-    assert data["alarms"][1]["axis"] == "X"
+    assert data["alarms"][1]["axis"] == "1"
 
 
 async def test_read_alarms_none(fake):

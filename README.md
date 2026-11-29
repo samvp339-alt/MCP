@@ -68,7 +68,23 @@ claude mcp add my-mcp-server -- uv --directory C:\work\MCP run my-mcp-server
 }
 ```
 
-## CNC ツール（仮実装）
+## CNC データ取得の構成
+
+```
+GitHub Copilot ──stdio──> MCP サーバ (64bit Python)
+                              │ HTTP (127.0.0.1:8800)
+                              ▼
+                          CNC データ収集ツール cnc_collector (32bit Python)
+                              │ FOCAS2 (Fwlib32.dll)
+                              ▼
+                          CNC GUIDE (127.0.0.1:8193)
+```
+
+Fwlib32.dll は 32bit DLL のため、64bit の MCP サーバからは読み込めません。
+そのため収集ツールを別プロセス（32bit Python）で動かし、ローカル HTTP で呼び出します。
+収集ツールは標準ライブラリだけで動くので、32bit 環境へのパッケージのインストールは不要です。
+
+### MCP ツール（すべて読み取り専用）
 
 | ツール | 内容 |
 |---|---|
@@ -76,8 +92,40 @@ claude mcp add my-mcp-server -- uv --directory C:\work\MCP run my-mcp-server
 | `read_spindle_speed` | 各主軸の実回転数 [min^-1] |
 | `read_pmc` | PMC アドレスの値（例: `address="R100", count=2, data_type="word"`） |
 
-すべて読み取り専用です。収集処理は `CNC_COLLECTOR` で切り替えます（現在は `fake` のみ実装、ダミーデータを返す）。
-FOCAS 経由の実装は `src/cnc/collector.py` の `CncCollector` プロトコルに沿って追加してください。
+結果の `source` が `fake` の場合はダミーデータです。
+
+### 収集ツールの起動
+
+```powershell
+# 32bit Python を用意（初回のみ）
+uv python install cpython-3.12-windows-x86
+
+# CNC GUIDE から取得
+uv run --no-project --python cpython-3.12-windows-x86 python -m cnc_collector `
+    --backend focas --dll C:\FOCAS2\Fwlib32.dll --cnc-host 127.0.0.1 --cnc-port 8193
+
+# CNC なしで動作確認（ダミーデータ。64bit Python でも可）
+uv run python -m cnc_collector --backend fake
+```
+
+`fwlibe1.dll` など Fwlib32.dll が使う DLL は、Fwlib32.dll と同じフォルダに置いてください。
+FOCAS2 の DLL は FANUC の配布物なのでリポジトリには含めません（`.gitignore` で除外）。
+
+### HTTP API（収集ツール）
+
+| パス | 内容 |
+|---|---|
+| `GET /health` | 稼働確認 |
+| `GET /alarms` | 現在のアラーム |
+| `GET /spindles` | 主軸の実回転数 |
+| `GET /pmc?type=R&start=100&data_type=byte&count=1` | PMC の値 |
+
+エラー時は `{"error": {"code": "...", "message": "..."}}`（400 入力エラー / 502 CNC 読み取りエラー / 500 想定外）。
+
+### 設定
+
+MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`
+収集ツール側（環境変数またはオプション）: `COLLECTOR_PORT`、`COLLECTOR_BACKEND`、`FOCAS_DLL_PATH`、`CNC_HOST`、`CNC_PORT`、`CNC_TIMEOUT`
 
 ## ツールの追加
 

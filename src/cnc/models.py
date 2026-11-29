@@ -68,10 +68,6 @@ class PmcDataType(str, Enum):
     def size(self) -> int:
         return {"byte": 1, "word": 2, "long": 4}[self.value]
 
-    @property
-    def focas_code(self) -> int:
-        return {"byte": 0, "word": 1, "long": 2}[self.value]
-
 
 # PMC アドレス種別と FOCAS の adr_type の対応（読み取り可能なもののみ）
 PMC_ADDRESS_TYPES: dict[str, int] = {
@@ -88,7 +84,7 @@ PMC_ADDRESS_TYPES: dict[str, int] = {
     "E": 12,
 }
 
-PMC_MAX_ADDRESS = 99999
+PMC_MAX_ADDRESS = 65535  # FOCAS の pmc_rdpmcrng はアドレスが unsigned short
 
 _ADDRESS_RE = re.compile(r"^\s*([A-Za-z])\s*(\d{1,5})\s*$")
 
