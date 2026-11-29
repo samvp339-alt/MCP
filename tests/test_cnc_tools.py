@@ -91,7 +91,7 @@ def test_pmc_address_parse():
 async def test_read_pmc_byte(fake):
     fake.pmc_memory = {"X": {8: 0b0001_0000}}
     data = (await mcp.call_tool("cnc_read_pmc", {"address": "X8"})).structured_content
-    assert data["values"] == [{"address": "X0008", "value": 16, "bits": "00010000"}]
+    assert data["values"] == [{"address": "X0008", "value": 16, "bits": "00010000", "signals": []}]
 
 
 async def test_read_pmc_word_steps_by_two(fake):

@@ -15,10 +15,16 @@ import os
 import struct
 import sys
 
+from pathlib import Path
+
 from cnc_collector.api import make_server
 from cnc_collector.backends import FakeBackend, FocasBackend
+from cnc_collector.history import HistoryStore
 
 logger = logging.getLogger("cnc_collector")
+
+# 既定の履歴 DB: リポジトリ直下の data/cnc_history.db（起動フォルダに依存しない）
+DEFAULT_DB = str(Path(__file__).resolve().parent.parent / "data" / "cnc_history.db")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -36,6 +42,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cnc-host", default=env("CNC_HOST", "127.0.0.1"), help="CNC の IP アドレス (CNC_HOST)")
     p.add_argument("--cnc-port", type=int, default=int(env("CNC_PORT", "8193")), help="CNC の FOCAS ポート (CNC_PORT)")
     p.add_argument("--cnc-timeout", type=int, default=int(env("CNC_TIMEOUT", "10")), help="CNC 通信タイムアウト[秒] (CNC_TIMEOUT)")
+    p.add_argument(
+        "--db",
+        default=env("COLLECTOR_DB", DEFAULT_DB),
+        help="履歴を記録する SQLite ファイル。空文字で履歴を無効化 (COLLECTOR_DB)",
+    )
+    p.add_argument(
+        "--record-interval",
+        type=float,
+        default=float(env("COLLECTOR_RECORD_INTERVAL", "10")),
+        help="履歴を記録する間隔[秒]。0 で記録しない（検索は可能） (COLLECTOR_RECORD_INTERVAL)",
+    )
+    p.add_argument(
+        "--retention-days",
+        type=int,
+        default=int(env("COLLECTOR_RETENTION_DAYS", "30")),
+        help="履歴の保存日数。0 で削除しない (COLLECTOR_RETENTION_DAYS)",
+    )
     p.add_argument("--log-level", default=env("LOG_LEVEL", "INFO"), help="ログレベル (LOG_LEVEL)")
     return p.parse_args(argv)
 
@@ -58,8 +81,13 @@ def main(argv: list[str] | None = None) -> None:
         logger.info("Python %s (%dbit)", sys.version.split()[0], bits)
         backend = FocasBackend(args.dll, args.cnc_host, args.cnc_port, args.cnc_timeout)
 
-    server = make_server(backend, args.host, args.port)
+    history = HistoryStore(args.db) if args.db else None
+    server = make_server(backend, args.host, args.port, history, args.record_interval, args.retention_days)
     logger.info("listening on http://%s:%d (%s)", args.host, server.server_port, backend.describe())
+    if history:
+        logger.info("history: %s (every %ss, keep %d days)", args.db, args.record_interval, args.retention_days)
+    else:
+        logger.info("history: disabled")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -67,6 +95,8 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         server.server_close()
         backend.close()
+        if history:
+            history.close()
 
 
 if __name__ == "__main__":

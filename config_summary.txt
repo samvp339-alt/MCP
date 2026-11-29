@@ -7,7 +7,7 @@ my-mcp-server 設定一覧
 ======================================================================
 名前            : my-mcp-server
 バージョン      : 0.1.0
-説明            : Python製 MCP サーバのひな形
+説明            : FANUC CNC のアラーム・主軸回転数・PMC・履歴を読む MCP サーバ
 Python 要件     : >=3.10
 使用 Python     : 3.15 (.python-version)
 ビルド          : hatchling（パッケージ対象: src, config）
@@ -42,6 +42,8 @@ example_api_key   EXAMPLE_API_KEY    未設定
 cnc_collector     CNC_COLLECTOR      http   (http = 収集ツールを HTTP で呼ぶ / fake = ダミー)
 collector_url     COLLECTOR_URL      http://127.0.0.1:8800
 collector_timeout COLLECTOR_TIMEOUT  15 [秒]（収集ツールの CNC_TIMEOUT より長くする）
+alarm_guide_path  ALARM_GUIDE_PATH   data/alarm_guide.csv（アラーム解説）
+pmc_signals_path  PMC_SIGNALS_PATH   data/pmc_signals.csv（PMC 信号名）
 
 CNC データ収集ツール (cnc_collector) の設定 ※.env は読まない。環境変数またはオプションで指定
 オプション      環境変数            既定値
@@ -53,6 +55,9 @@ CNC データ収集ツール (cnc_collector) の設定 ※.env は読まない�
 --cnc-host      CNC_HOST            127.0.0.1
 --cnc-port      CNC_PORT            8193
 --cnc-timeout   CNC_TIMEOUT         10 [秒]
+--db            COLLECTOR_DB        data/cnc_history.db（空文字で履歴無効）
+--record-interval COLLECTOR_RECORD_INTERVAL  10 [秒]（0 で記録しない）
+--retention-days  COLLECTOR_RETENTION_DAYS   30 [日]（0 で削除しない）
 --log-level     LOG_LEVEL           INFO
 
 ======================================================================
@@ -60,32 +65,53 @@ CNC データ収集ツール (cnc_collector) の設定 ※.env は読まない�
 ======================================================================
 実装        : MCP Python SDK v2 の MCPServer
 instructions: src/server.py の INSTRUCTIONS。ツール選択のガイドとして以下を記載
-              - 質問の種類ごとに使うツール（漠然とした質問はアラーム＋主軸の両方）
-              - 結果の扱い（source=fake はダミーと明示、アラーム 0 件の答え方、
-                収集ツール未起動時はユーザーに起動を依頼）
-              - できないこと（書き込み、履歴・プログラム等の読み取り、
-                信号名→アドレス変換）は呼ばずに未対応と答える
+              - 質問の種類ごとに使うツール（漠然とした質問は cnc_read_status、
+                過去のことは *_history、信号名だけなら cnc_find_pmc_signal → cnc_read_pmc）
+              - 結果の扱い（notes を必ず伝える、source=fake はダミーと明示、
+                guide がないアラームの原因は推測で断定しない、エラーの「次にすること」を伝える）
+              - できないこと（書き込み、プログラム・パラメータ・位置などの読み取り）は
+                呼ばずに未対応と答える
 
-ツール (src/tools/cnc.py)  ※サンプルの add / now は削除済み
-  すべて読み取り専用 (readOnlyHint=true, destructiveHint=false, openWorldHint=true)
+ツール (src/tools/cnc.py)  ※すべて読み取り専用 (readOnlyHint=true, destructiveHint=false)
   ツール名は cnc_ で始める。説明文に「使う場面」「返す内容」「使わない場面」を書く
+  結果には notes（回答時に伝える補足）を付ける
 
-  ツール名                  表示名 (title)
-  - cnc_read_alarms         CNC アラーム読み取り     現在発生中のアラーム一覧
+  ツール名                  表示名 (title)          内容
+  - cnc_read_status         CNC 状態まとめ           アラーム＋主軸回転数＋要約文（summary）
+  - cnc_read_alarms         CNC アラーム読み取り     現在のアラーム（guide = 解説付き）
   - cnc_read_spindle_speed  CNC 主軸回転数読み取り   各主軸の実回転数 [min^-1]
-  - cnc_read_pmc            CNC PMC 読み取り         PMC アドレスの値を連続読み取り
+  - cnc_read_pmc            CNC PMC 読み取り         PMC の値＋信号名・ビットごとの ON/OFF
       address 例: R100 / X8 / D0（対応種別: G F Y X A R T K C D E）
       ビット指定（X8.4）は不可。指定するとバイトで読む方法をエラーで案内する
       data_type: byte / word / long、count: 1〜100
+  - cnc_find_pmc_signal     PMC 信号名検索           信号名・説明からアドレスを探す
+                                                     （CNC にアクセスしない。openWorldHint=false）
+  - cnc_read_alarm_history  CNC アラーム履歴         hours=1〜720（既定 24）、発生・解除日時
+  - cnc_read_spindle_history CNC 主軸回転数履歴      minutes=1〜10080（既定 60）、統計＋最近の記録
   排他制御: threading.Lock で収集処理の呼び出しを直列化
-  エラー  : CncError / 入力エラーは ToolError (isError=true) で返す
+  エラー  : CncError / 入力エラーは ToolError (isError=true) で返す。
+            収集ツールのエラーコード（EW_SOCKET など）に応じて「次にすること」を付ける
+
+プロンプト (src/prompts.py)  ※Copilot Chat では「/」から選ぶ
+  - check_machine_status  機械の状態確認       cnc_read_status → 要約
+  - investigate_alarms    アラームの原因調査   cnc_read_alarms → cnc_read_alarm_history → まとめ
+                          （引数 alarm_code: 省略可）
+  - check_pmc_signal      PMC 信号の状態確認   cnc_find_pmc_signal → cnc_read_pmc（引数 signal）
+
+参照データ (src/cnc/reference.py, data/*.csv)
+  - alarm_guide.csv  code,title,cause,action      → アラームの guide
+  - pmc_signals.csv  address,bit,name,comment     → PMC の signals、信号名検索
+  - UTF-8 / Shift_JIS(cp932) のどちらでも読める。更新時刻が変わると自動で読み直す
+  - 入っている行は【記入例・要確認】。マニュアル・ラダーのシンボル表から正式な内容に書き換える
 
 収集処理との接続部 (src/cnc/)
   - collector.py  CncCollector（インターフェース）
                   HttpCollector（収集ツールをローカル HTTP で呼ぶ。標準ライブラリの urllib）
                   FakeCollector（MCP 単体で動かすダミー）
                   create_collector()（CNC_COLLECTOR で切り替え）
-  - models.py     Alarm / Spindle / PmcAddress / PmcValue などのデータモデル
+  - models.py     Alarm / AlarmEvent / Spindle / SpindleStats / PmcValue / PmcSignal /
+                  StatusResult などのデータモデル
+  - reference.py  参照データ（CSV）の読み込み
   - PMC アドレス上限: 65535（FOCAS の pmc_rdpmcrng が unsigned short のため）
 
 ======================================================================
@@ -104,13 +130,16 @@ instructions: src/server.py の INSTRUCTIONS。ツール選択のガイドとし
                  1 回だけ再接続）、FakeBackend（ダミー）
   - api.py       HTTP API（シングルスレッドで 1 件ずつ処理）
                    GET /health, /alarms, /spindles,
-                   /pmc?type=R&start=100&data_type=byte&count=1
-                 エラー: 400 入力 / 404 パス / 502 CNC 読み取り / 500 想定外
+                   /pmc?type=R&start=100&data_type=byte&count=1,
+                   /history/alarms?since=..&limit=.., /history/spindles?since=..&name=..&limit=..
+                 履歴の定期記録は serve_forever の service_actions（同じスレッド）で行う
+                 エラー: 400 入力 / 404 パス / 502 CNC 読み取り / 503 履歴無効 / 500 想定外
                  応答形式: {"error": {"code": "...", "message": "..."}}
+  - history.py   履歴の SQLite（alarm_events: 発生〜解除を 1 行 / spindle_samples）
+                 保存期間を過ぎたデータは 1 時間ごとに削除（発生中のアラームは残す）
   - __main__.py  起動処理（argparse）。127.0.0.1 以外で待ち受けると警告
 
-リソース / プロンプト: なし（サンプルの info://server, greeting://{name},
-                       review_code は削除済み）
+リソース: なし
 
 ======================================================================
 4. ロギング (src/utils/logger.py)
@@ -128,18 +157,19 @@ GitHub Copilot / VS Code (.vscode/mcp.json):
   command  : uv
   args     : --directory ${workspaceFolder} run my-mcp-server
   状態     : 作成済み。Copilot からの呼び出しは未確認
+             （確認用の質問リスト: docs/tool_selection_eval.md）
 
 Claude Code (.mcp.json、プロジェクトスコープ):
   サーバ名 : my-mcp-server
   command  : uv
   args     : --directory C:\work\MCP run my-mcp-server
-  状態     : 接続確認済み（cnc_read_* 3 ツールを fake データで確認）
+  状態     : 接続確認済み（cnc_read_* を fake データで確認）
 
 ======================================================================
 6. その他
 ======================================================================
 .gitignore: .venv/, __pycache__/, *.py[cod], *.egg-info/, dist/, build/,
-            .pytest_cache/, *.pyc, .env, *.dll
-テスト    : tests/test_tools.py, test_cnc_tools.py, test_cnc_collector.py,
-            test_http_collector.py（計 41 件）
+            .pytest_cache/, *.pyc, .env, *.dll, data/*.db, data/*.db-*
+テスト    : tests/test_tools.py, test_cnc_tools.py, test_cnc_features.py,
+            test_cnc_collector.py, test_http_collector.py, test_history.py（計 74 件）
 依存一覧  : requirements.txt（uv export で生成、pip 互換用）

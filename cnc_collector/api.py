@@ -1,4 +1,4 @@
-"""収集ツールのローカル HTTP API。
+"""収集ツールのローカル HTTP API と、履歴の定期記録。
 
 エンドポイント（すべて GET、応答は JSON）:
   /health                                   稼働確認
@@ -6,47 +6,123 @@
   /spindles                                 主軸の実回転数
   /pmc?type=R&start=100&data_type=byte&count=1
                                             PMC の値
+  /history/alarms?since=<ISO8601>&limit=50  アラームの発生・解除の履歴
+  /history/spindles?since=<ISO8601>&name=S1&limit=120
+                                            主軸回転数の統計とサンプル
 
 エラー応答: {"error": {"code": "...", "message": "..."}}
-  400 入力エラー / 404 不明なパス / 502 CNC 読み取りエラー / 500 想定外のエラー
+  400 入力エラー / 404 不明なパス / 502 CNC 読み取りエラー /
+  503 履歴が無効 / 500 想定外のエラー
 
-FOCAS のハンドルをスレッド間で共有しないよう、HTTPServer はシングルスレッドで使う
-（要求は 1 件ずつ順番に処理される）。
+FOCAS のハンドルをスレッド間で共有しないよう、HTTPServer はシングルスレッドで使う。
+履歴の記録も serve_forever() のループ（service_actions）の中、つまり同じスレッドで行う。
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from cnc_collector.backends import PMC_ADDRESS_TYPES, PMC_DATA_TYPES, BackendError
+from cnc_collector.history import HistoryStore, now_iso
 
 logger = logging.getLogger(__name__)
 
 PMC_MAX_COUNT = 100
 PMC_MAX_ADDRESS = 65535  # pmc_rdpmcrng のアドレスは unsigned short
+HISTORY_MAX_LIMIT = 1000
+PURGE_INTERVAL_SEC = 3600
 
 
 class BadRequest(Exception):
     pass
 
 
-def _int_param(query: dict, name: str, default: int | None = None) -> int:
+class HistoryDisabled(Exception):
+    pass
+
+
+def _param(query: dict, name: str, default: str | None = None) -> str | None:
     values = query.get(name)
-    if not values:
+    return values[0] if values else default
+
+
+def _int_param(query: dict, name: str, default: int | None = None) -> int:
+    value = _param(query, name)
+    if value is None:
         if default is None:
             raise BadRequest(f"パラメータ {name} が必要です")
         return default
     try:
-        return int(values[0])
+        return int(value)
     except ValueError:
-        raise BadRequest(f"パラメータ {name} は整数で指定してください: {values[0]!r}") from None
+        raise BadRequest(f"パラメータ {name} は整数で指定してください: {value!r}") from None
+
+
+def _since_param(query: dict) -> str:
+    since = _param(query, "since")
+    if not since:
+        raise BadRequest("パラメータ since（ISO 8601 の日時）が必要です")
+    try:
+        dt = datetime.fromisoformat(since)
+    except ValueError:
+        raise BadRequest(f"since の形式が不正です: {since!r}（例: 2026-11-30T09:00:00+09:00）") from None
+    # 保存している時刻表現（ローカル時刻・オフセット付き）にそろえる
+    return dt.astimezone().isoformat(timespec="seconds")
+
+
+class CollectorServer(HTTPServer):
+    """バックエンドと履歴ストアを持つ HTTP サーバ。待ち時間に履歴を記録する。"""
+
+    def __init__(self, address, backend, history: HistoryStore | None, record_interval: float, retention_days: int):
+        super().__init__(address, CollectorHandler)
+        self.backend = backend
+        self.history = history
+        self.record_interval = record_interval
+        self.retention_days = retention_days
+        self._next_record = 0.0
+        self._next_purge = 0.0
+        self._last_record_error: str | None = None
+
+    def service_actions(self) -> None:
+        """serve_forever() のループから呼ばれる（要求処理と同じスレッド）。"""
+        if self.history is None or self.record_interval <= 0:
+            return
+        now = time.monotonic()
+        if now >= self._next_record:
+            self._next_record = now + self.record_interval
+            self.record_once()
+        if self.retention_days > 0 and now >= self._next_purge:
+            self._next_purge = now + PURGE_INTERVAL_SEC
+            self.history.purge(self.retention_days)
+
+    def record_once(self) -> None:
+        """現在のアラームと主軸回転数を 1 回読み、履歴に記録する。"""
+        if self.history is None:
+            return
+        at = now_iso()
+        try:
+            alarms = self.backend.read_alarms()
+            spindles = self.backend.read_spindles()
+        except BackendError as e:
+            # CNC が止まっている間はずっと失敗するので、状態が変わったときだけログに出す
+            if str(e) != self._last_record_error:
+                logger.warning("履歴の記録に失敗しました（CNC から読めません）: %s", e)
+                self._last_record_error = str(e)
+            return
+        if self._last_record_error:
+            logger.info("履歴の記録を再開しました")
+            self._last_record_error = None
+        self.history.record_alarms(alarms, at)
+        self.history.record_spindles(spindles, at)
 
 
 class CollectorHandler(BaseHTTPRequestHandler):
-    backend = None  # make_server で設定する
+    server: CollectorServer
 
     def do_GET(self) -> None:  # noqa: N802 (http.server の命名規則)
         url = urlsplit(self.path)
@@ -56,6 +132,8 @@ class CollectorHandler(BaseHTTPRequestHandler):
             "/alarms": self._alarms,
             "/spindles": self._spindles,
             "/pmc": self._pmc,
+            "/history/alarms": self._history_alarms,
+            "/history/spindles": self._history_spindles,
         }
         route = routes.get(url.path)
         if route is None:
@@ -65,6 +143,8 @@ class CollectorHandler(BaseHTTPRequestHandler):
             self._json(200, route(query))
         except BadRequest as e:
             self._error(400, "BAD_REQUEST", str(e))
+        except HistoryDisabled as e:
+            self._error(503, "HISTORY_DISABLED", str(e))
         except BackendError as e:
             logger.warning("%s: %s", url.path, e)
             self._error(502, e.code, str(e))
@@ -72,10 +152,29 @@ class CollectorHandler(BaseHTTPRequestHandler):
             logger.exception("unexpected error on %s", url.path)
             self._error(500, "INTERNAL_ERROR", f"{type(e).__name__}: {e}")
 
+    @property
+    def backend(self):
+        return self.server.backend
+
+    def _require_history(self) -> HistoryStore:
+        if self.server.history is None:
+            raise HistoryDisabled("履歴の記録が無効です。収集ツールを --db を指定して起動してください")
+        return self.server.history
+
     # --- エンドポイント ---------------------------------------------------------
 
     def _health(self, query: dict) -> dict:
-        return {"status": "ok", "source": self.backend.source, "backend": self.backend.describe()}
+        history = self.server.history
+        return {
+            "status": "ok",
+            "source": self.backend.source,
+            "backend": self.backend.describe(),
+            "history": {
+                "enabled": history is not None,
+                "db": history.path if history else None,
+                "record_interval_sec": self.server.record_interval,
+            },
+        }
 
     def _alarms(self, query: dict) -> dict:
         return {"source": self.backend.source, "alarms": self.backend.read_alarms()}
@@ -84,10 +183,10 @@ class CollectorHandler(BaseHTTPRequestHandler):
         return {"source": self.backend.source, "spindles": self.backend.read_spindles()}
 
     def _pmc(self, query: dict) -> dict:
-        adr_type = (query.get("type") or [""])[0].upper()
+        adr_type = (_param(query, "type") or "").upper()
         if adr_type not in PMC_ADDRESS_TYPES:
             raise BadRequest(f"type が不正です: {adr_type!r}（対応: {', '.join(PMC_ADDRESS_TYPES)}）")
-        data_type = (query.get("data_type") or ["byte"])[0].lower()
+        data_type = (_param(query, "data_type") or "byte").lower()
         if data_type not in PMC_DATA_TYPES:
             raise BadRequest(f"data_type が不正です: {data_type!r}（byte / word / long）")
         start = _int_param(query, "start")
@@ -100,6 +199,23 @@ class CollectorHandler(BaseHTTPRequestHandler):
 
         values = self.backend.read_pmc(adr_type, start, data_type, count)
         return {"source": self.backend.source, "type": adr_type, "start": start, "data_type": data_type, "values": values}
+
+    def _history_alarms(self, query: dict) -> dict:
+        history = self._require_history()
+        since = _since_param(query)
+        limit = _int_param(query, "limit", 50)
+        if not 1 <= limit <= HISTORY_MAX_LIMIT:
+            raise BadRequest(f"limit は 1〜{HISTORY_MAX_LIMIT} で指定してください: {limit}")
+        return {"source": self.backend.source, "since": since, "events": history.alarm_events(since, limit)}
+
+    def _history_spindles(self, query: dict) -> dict:
+        history = self._require_history()
+        since = _since_param(query)
+        limit = _int_param(query, "limit", 120)
+        if not 1 <= limit <= HISTORY_MAX_LIMIT:
+            raise BadRequest(f"limit は 1〜{HISTORY_MAX_LIMIT} で指定してください: {limit}")
+        name = _param(query, "name") or None
+        return {"source": self.backend.source, "since": since, **history.spindle_history(since, name, limit)}
 
     # --- 応答 -----------------------------------------------------------------
 
@@ -118,7 +234,16 @@ class CollectorHandler(BaseHTTPRequestHandler):
         logger.info("%s %s", self.address_string(), format % args)
 
 
-def make_server(backend, host: str, port: int) -> HTTPServer:
-    """backend を使う HTTP サーバを作る（port=0 なら空いているポートを使う）。"""
-    handler = type("BoundCollectorHandler", (CollectorHandler,), {"backend": backend})
-    return HTTPServer((host, port), handler)
+def make_server(
+    backend,
+    host: str,
+    port: int,
+    history: HistoryStore | None = None,
+    record_interval: float = 0,
+    retention_days: int = 0,
+) -> CollectorServer:
+    """backend を使う HTTP サーバを作る（port=0 なら空いているポートを使う）。
+
+    history を渡すと履歴 API が有効になり、record_interval 秒ごとに記録する（0 なら記録しない）。
+    """
+    return CollectorServer((host, port), backend, history, record_interval, retention_days)

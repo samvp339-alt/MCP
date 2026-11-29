@@ -12,14 +12,11 @@ CNC 関連のツールは cnc_ で始める。
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from src.tools.cnc import CNC_TOOLS, ToolSpec
-
-# CNC ツールはすべて読み取り専用。外部機器（CNC）にアクセスする
-CNC_ANNOTATIONS = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
+from src.tools.cnc import CNC_TOOLS
 
 
 def register_tools(mcp: MCPServer) -> None:
-    """CNC_TOOLS に並べたツールをすべてサーバに登録する。"""
-    spec: ToolSpec
+    """CNC_TOOLS に並べたツールをすべてサーバに登録する（すべて読み取り専用）。"""
     for spec in CNC_TOOLS:
-        mcp.add_tool(spec.fn, title=spec.title, annotations=CNC_ANNOTATIONS)
+        annotations = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=spec.open_world)
+        mcp.add_tool(spec.fn, title=spec.title, annotations=annotations)

@@ -9,3 +9,7 @@ build/
 .env
 # FOCAS2 ライブラリ（FANUC の配布物。リポジトリに含めない）
 *.dll
+
+# 履歴 DB（収集ツールが作成）
+data/*.db
+data/*.db-*

@@ -34,7 +34,7 @@ async def test_read_spindle_speed_via_http(via_http):
 async def test_read_pmc_via_http(via_http):
     via_http.pmc_memory = {"X": {8: 0b0001_0000}}
     data = (await mcp.call_tool("cnc_read_pmc", {"address": "X8"})).structured_content
-    assert data["values"] == [{"address": "X0008", "value": 16, "bits": "00010000"}]
+    assert data["values"] == [{"address": "X0008", "value": 16, "bits": "00010000", "signals": []}]
 
 
 async def test_backend_error_becomes_tool_error(via_http):

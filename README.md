@@ -13,13 +13,17 @@ FANUC CNC（CNC GUIDE / 実機）のアラーム・主軸回転数・PMC を読�
 ├── .env.example         # 環境変数のテンプレート
 ├── src/
 │   ├── server.py        # MCP サーバのメインファイル（instructions = ツールの使い分けガイド）
+│   ├── prompts.py       # 調査手順の Prompt
 │   ├── tools/
 │   │   ├── __init__.py  # register_tools()（表示名・読み取り専用の注釈を付けて登録）
-│   │   └── cnc.py       # CNC ツール（cnc_read_*）
-│   ├── cnc/             # 収集ツールとの接続部（HttpCollector / FakeCollector）
+│   │   └── cnc.py       # CNC ツール（cnc_read_* / cnc_find_pmc_signal）
+│   ├── cnc/             # 収集ツールとの接続部（HttpCollector / FakeCollector）、参照データ（CSV）
 │   └── utils/
 │       └── logger.py    # ロギング設定（stderr 出力）
-├── cnc_collector/       # CNC データ収集ツール（別プロセス・32bit Python）
+├── cnc_collector/       # CNC データ収集ツール（別プロセス・32bit Python。履歴の SQLite 記録も担当）
+├── data/                # アラーム解説・PMC 信号名の CSV、履歴 DB（DB は Git 管理外）
+├── docs/
+│   └── tool_selection_eval.md  # ツール選択の評価用 質問リスト
 ├── tests/
 └── config/
     └── settings.py      # 環境変数 / .env から設定を読み込む
@@ -103,11 +107,46 @@ Fwlib32.dll は 32bit DLL のため、64bit の MCP サーバからは読み込�
 
 | ツール | 表示名 | 内容 |
 |---|---|---|
-| `cnc_read_alarms` | CNC アラーム読み取り | 現在発生中のアラーム一覧 |
+| `cnc_read_status` | CNC 状態まとめ | アラームと主軸回転数をまとめて返す（要約文付き） |
+| `cnc_read_alarms` | CNC アラーム読み取り | 現在発生中のアラーム一覧（解説付き） |
 | `cnc_read_spindle_speed` | CNC 主軸回転数読み取り | 各主軸の実回転数 [min^-1] |
-| `cnc_read_pmc` | CNC PMC 読み取り | PMC アドレスの値（例: `address="R100", count=2, data_type="word"`） |
+| `cnc_read_pmc` | CNC PMC 読み取り | PMC アドレスの値と信号名・ON/OFF（例: `address="R100", count=2, data_type="word"`） |
+| `cnc_find_pmc_signal` | PMC 信号名検索 | 信号名・説明からアドレスを探す（CNC にはアクセスしない） |
+| `cnc_read_alarm_history` | CNC アラーム履歴 | 過去のアラームの発生・解除（解説付き） |
+| `cnc_read_spindle_history` | CNC 主軸回転数履歴 | 過去の回転数の統計（最小・最大・平均）と最近の記録 |
 
 結果の `source` が `fake` の場合はダミーデータです。
+結果の `notes` には、回答時にユーザーへ伝えるべき補足（ダミーデータである、アラームがない など）が入ります。
+
+### 調査手順の Prompt
+
+Copilot Chat では `/` から選べます。
+
+| Prompt | 表示名 | 手順 |
+|---|---|---|
+| `check_machine_status` | 機械の状態確認 | `cnc_read_status` → 要約 |
+| `investigate_alarms` | アラームの原因調査 | `cnc_read_alarms` → `cnc_read_alarm_history` → 必要なら主軸 → まとめ |
+| `check_pmc_signal` | PMC 信号の状態確認 | `cnc_find_pmc_signal` → `cnc_read_pmc` → ON/OFF |
+
+### アラーム解説・PMC 信号名（CSV）
+
+| ファイル | 列 | 内容 |
+|---|---|---|
+| `data/alarm_guide.csv` | `code,title,cause,action` | アラームコード（例: PS0010）ごとの内容・原因・対処 |
+| `data/pmc_signals.csv` | `address,bit,name,comment` | PMC アドレス（例: X8）とビット（0〜7。空欄ならアドレス全体）ごとの信号名・説明 |
+
+- 入っている行は**記入例**です（【記入例・要確認】と書いてあります）。機械のマニュアルやラダーのシンボル表を見て、正しい内容に書き換えてください。
+- Excel で編集してかまいません。UTF-8 と Shift_JIS（Excel の「CSV（コンマ区切り）」）のどちらでも読めます。
+- 保存すると次の呼び出しから反映されます（サーバの再起動は不要）。不正な行は読み飛ばし、ログに出します。
+- 場所は `.env` の `ALARM_GUIDE_PATH` / `PMC_SIGNALS_PATH` で変えられます。
+
+### 履歴（SQLite）
+
+収集ツールが一定間隔（既定 10 秒）でアラームと主軸回転数を読み、`data/cnc_history.db` に記録します。
+
+- アラームは発生と解除を 1 行で記録します。記録間隔より短いアラームは残らないことがあります。
+- 既定で 30 日を過ぎたデータを削除します（発生中のアラームは消しません）。
+- DB ファイルは `.gitignore` で除外しています。
 
 ### 収集ツールの起動
 
@@ -121,6 +160,10 @@ uv run --no-project --python cpython-3.12-windows-x86 python -m cnc_collector `
 
 # CNC なしで動作確認（ダミーデータ。64bit Python でも可）
 uv run python -m cnc_collector --backend fake
+
+# 履歴の記録間隔・保存日数・DB の場所を変える / 履歴を無効にする
+uv run python -m cnc_collector --backend fake --record-interval 1 --retention-days 7 --db C:\data\cnc.db
+uv run python -m cnc_collector --backend fake --db ""
 ```
 
 `fwlibe1.dll` など Fwlib32.dll が使う DLL は、Fwlib32.dll と同じフォルダに置いてください。
@@ -134,19 +177,22 @@ FOCAS2 の DLL は FANUC の配布物なのでリポジトリには含めませ�
 | `GET /alarms` | 現在のアラーム |
 | `GET /spindles` | 主軸の実回転数 |
 | `GET /pmc?type=R&start=100&data_type=byte&count=1` | PMC の値 |
+| `GET /history/alarms?since=<ISO8601>&limit=50` | アラームの発生・解除の履歴 |
+| `GET /history/spindles?since=<ISO8601>&name=S1&limit=120` | 主軸回転数の統計と最近の記録 |
 
-エラー時は `{"error": {"code": "...", "message": "..."}}`（400 入力エラー / 502 CNC 読み取りエラー / 500 想定外）。
+エラー時は `{"error": {"code": "...", "message": "..."}}`（400 入力エラー / 502 CNC 読み取りエラー / 503 履歴が無効 / 500 想定外）。
 
 ### 設定
 
-MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`
-収集ツール側（環境変数またはオプション）: `COLLECTOR_PORT`、`COLLECTOR_BACKEND`、`FOCAS_DLL_PATH`、`CNC_HOST`、`CNC_PORT`、`CNC_TIMEOUT`
+MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`、`ALARM_GUIDE_PATH`、`PMC_SIGNALS_PATH`
+収集ツール側（環境変数またはオプション）: `COLLECTOR_PORT`、`COLLECTOR_BACKEND`、`FOCAS_DLL_PATH`、`CNC_HOST`、`CNC_PORT`、`CNC_TIMEOUT`、`COLLECTOR_DB`、`COLLECTOR_RECORD_INTERVAL`、`COLLECTOR_RETENTION_DAYS`
 
 ## ツールの追加
 
 1. `src/tools/cnc.py`（または新しいモジュール）に関数を書く。ツール名は関数名になるので `cnc_` で始める
 2. `ToolSpec(関数, "表示名")` を `CNC_TOOLS` に加える
 3. `src/server.py` の `INSTRUCTIONS`（ツールの使い分け・できないこと）を更新する
+4. 必要なら `src/prompts.py` の調査手順と、`docs/tool_selection_eval.md` の評価用の質問を更新する
 
 型ヒントと docstring から入力スキーマと説明文が自動生成されます。
 説明文と引数の `description` は、Copilot などがツールを選ぶ唯一の手がかりです。

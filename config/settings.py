@@ -28,5 +28,9 @@ class Settings:
     collector_url: str = os.getenv("COLLECTOR_URL", "http://127.0.0.1:8800")
     collector_timeout: float = float(os.getenv("COLLECTOR_TIMEOUT", "15"))
 
+    # 参照データ（CSV）。結果にアラーム解説や PMC 信号名を付けるのに使う
+    alarm_guide_path: str = os.getenv("ALARM_GUIDE_PATH", str(PROJECT_ROOT / "data" / "alarm_guide.csv"))
+    pmc_signals_path: str = os.getenv("PMC_SIGNALS_PATH", str(PROJECT_ROOT / "data" / "pmc_signals.csv"))
+
 
 settings = Settings()

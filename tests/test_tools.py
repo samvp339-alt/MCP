@@ -1,4 +1,4 @@
-"""ツールの登録内容と、LLM がツールを選ぶための説明のテスト。"""
+"""ツール・Prompt の登録内容と、LLM がツールを選ぶための説明のテスト。"""
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -6,40 +6,73 @@ from mcp.server.mcpserver.exceptions import ToolError
 from src.server import INSTRUCTIONS, mcp
 from src.tools.cnc import CNC_TOOLS
 
-EXPECTED = {
+EXPECTED_TOOLS = {
+    "cnc_read_status": "CNC 状態まとめ",
     "cnc_read_alarms": "CNC アラーム読み取り",
     "cnc_read_spindle_speed": "CNC 主軸回転数読み取り",
     "cnc_read_pmc": "CNC PMC 読み取り",
+    "cnc_find_pmc_signal": "PMC 信号名検索",
+    "cnc_read_alarm_history": "CNC アラーム履歴",
+    "cnc_read_spindle_history": "CNC 主軸回転数履歴",
+}
+
+EXPECTED_PROMPTS = {
+    "check_machine_status": "機械の状態確認",
+    "investigate_alarms": "アラームの原因調査",
+    "check_pmc_signal": "PMC 信号の状態確認",
 }
 
 
-async def test_only_cnc_tools_registered():
+async def test_tools_registered_with_titles():
     tools = {t.name: t for t in await mcp.list_tools()}
-    assert set(tools) == set(EXPECTED)  # サンプル（add / now）は残っていない
-    for name, title in EXPECTED.items():
+    assert set(tools) == set(EXPECTED_TOOLS)
+    for name, title in EXPECTED_TOOLS.items():
         assert tools[name].title == title
+        assert tools[name].annotations.read_only_hint is True
+        assert tools[name].annotations.destructive_hint is False
+    # 信号名検索は CNC にアクセスしない
+    assert tools["cnc_find_pmc_signal"].annotations.open_world_hint is False
+    assert tools["cnc_read_alarms"].annotations.open_world_hint is True
 
 
-async def test_no_sample_resources_or_prompts():
+async def test_prompts_registered():
+    prompts = {p.name: p for p in await mcp.list_prompts()}
+    assert {n: p.title for n, p in prompts.items()} == EXPECTED_PROMPTS
     assert await mcp.list_resources() == []
-    assert await mcp.list_resource_templates() == []
-    assert await mcp.list_prompts() == []
 
 
 async def test_descriptions_explain_when_to_use():
     tools = {t.name: t for t in await mcp.list_tools()}
     for name, tool in tools.items():
         assert "使う場面" in tool.description, name
-    # 引数にはすべて説明がある
-    for prop in tools["cnc_read_pmc"].input_schema["properties"].values():
-        assert prop.get("description"), prop
+        assert "使わない場面" in tool.description or "注意" in tool.description, name
+        # 引数にはすべて説明がある
+        for arg, prop in tool.input_schema.get("properties", {}).items():
+            assert prop.get("description"), f"{name}.{arg}"
 
 
 def test_instructions_mention_every_tool():
     for spec in CNC_TOOLS:
         assert spec.fn.__name__ in INSTRUCTIONS
     assert "fake" in INSTRUCTIONS  # ダミーデータの扱い
+    assert "notes" in INSTRUCTIONS
     assert "できないこと" in INSTRUCTIONS
+
+
+async def test_prompt_steps_use_existing_tools():
+    tool_names = {t.name for t in await mcp.list_tools()}
+    for name in EXPECTED_PROMPTS:
+        args = {"signal": "非常停止"} if name == "check_pmc_signal" else {}
+        result = await mcp.get_prompt(name, args)
+        text = result.messages[0].content.text
+        used = {t for t in tool_names if t in text}
+        assert used, name  # 少なくとも 1 つのツールを指示している
+        assert "notes" in text
+
+
+async def test_investigate_alarms_prompt_with_code():
+    result = await mcp.get_prompt("investigate_alarms", {"alarm_code": "PS0010"})
+    assert "アラーム PS0010" in result.messages[0].content.text
 
 
 async def test_bit_address_error_explains_how_to_read_bit():

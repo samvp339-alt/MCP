@@ -17,8 +17,11 @@ from urllib.request import urlopen
 from config.settings import settings
 from src.cnc.models import (
     Alarm,
+    AlarmEvent,
     PmcAddress,
     PmcDataType,
+    SpindleSample,
+    SpindleStats,
 )
 
 
@@ -51,10 +54,31 @@ class CncCollector(Protocol):
         """
         ...
 
+    def read_alarm_history(self, since: str, limit: int) -> list[AlarmEvent]:
+        """since（ISO 8601）以降のアラームの発生・解除を新しい順に返す。"""
+        ...
+
+    def read_spindle_history(
+        self, since: str, spindle: str | None, limit: int
+    ) -> tuple[list[SpindleStats], list[SpindleSample]]:
+        """since 以降の主軸回転数の統計と、最近の記録（古い順）を返す。"""
+        ...
+
 
 # ---------------------------------------------------------------------------
 # HTTP（CNC データ収集ツール）
 # ---------------------------------------------------------------------------
+
+# 収集ツールが返すエラーコードごとの「次にすること」
+ERROR_HINTS = {
+    "EW_SOCKET": "CNC GUIDE（または実機）が起動しているか、FOCAS 通信（ポート 8193）が有効か確認するようユーザーに伝えてください。",
+    "EW_HANDLE": "CNC との接続が切れました。CNC GUIDE（または実機）が起動しているか確認するようユーザーに伝えてください。",
+    "EW_NUMBER": "指定したアドレスや番号がこの CNC の範囲外です。PMC の場合はアドレスを確認してください。",
+    "EW_ATTRIB": "指定した種別はこの CNC では使えません。",
+    "EW_NOOPT": "この機能に必要なオプションが CNC にありません。",
+    "EW_BUSY": "CNC が処理中です。少し待ってから再度試してください。",
+    "HISTORY_DISABLED": "履歴は記録されていません。収集ツールを --db を指定して起動する必要があります。",
+}
 
 
 class HttpCollector:
@@ -74,7 +98,7 @@ class HttpCollector:
     def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         if params:
-            url += "?" + urlencode(params)
+            url += "?" + urlencode({k: v for k, v in params.items() if v is not None})
         try:
             with urlopen(url, timeout=self.timeout) as res:
                 body = json.load(res)
@@ -84,7 +108,8 @@ class HttpCollector:
             if isinstance(e.reason, (TimeoutError, socket.timeout)):
                 raise CncError(self._timeout_message()) from e
             raise CncError(
-                f"CNC データ収集ツールに接続できません（{self.base_url}）。起動しているか確認してください: {e.reason}"
+                f"CNC データ収集ツールに接続できません（{self.base_url}）。"
+                f"収集ツール（python -m cnc_collector）を起動するようユーザーに依頼してください: {e.reason}"
             ) from e
         except (TimeoutError, socket.timeout) as e:
             raise CncError(self._timeout_message()) from e
@@ -98,9 +123,11 @@ class HttpCollector:
     def _error_message(e: HTTPError) -> str:
         try:
             err = json.load(e)["error"]
-            return f"{err['code']}: {err['message']}"
         except Exception:
             return f"HTTP {e.code} {e.reason}"
+        message = f"{err['code']}: {err['message']}"
+        hint = ERROR_HINTS.get(err["code"])
+        return f"{message}。{hint}" if hint else message
 
     def read_alarms(self) -> list[Alarm]:
         body = self._get("/alarms")
@@ -114,6 +141,16 @@ class HttpCollector:
         params = {"type": start.type, "start": start.number, "data_type": data_type.value, "count": count}
         body = self._get("/pmc", params)
         return [int(v) for v in body["values"]]
+
+    def read_alarm_history(self, since: str, limit: int) -> list[AlarmEvent]:
+        body = self._get("/history/alarms", {"since": since, "limit": limit})
+        return [AlarmEvent(**e, active=e.get("cleared_at") is None) for e in body["events"]]
+
+    def read_spindle_history(
+        self, since: str, spindle: str | None, limit: int
+    ) -> tuple[list[SpindleStats], list[SpindleSample]]:
+        body = self._get("/history/spindles", {"since": since, "name": spindle, "limit": limit})
+        return [SpindleStats(**s) for s in body["stats"]], [SpindleSample(**s) for s in body["samples"]]
 
 
 # ---------------------------------------------------------------------------
@@ -134,9 +171,24 @@ class FakeCollector:
         ]
         self.spindles: list[tuple[str, int]] = [("S1", 1200), ("S2", 0)]
         self.pmc_memory: dict[str, dict[int, int]] = {}
+        self.alarm_events: list[AlarmEvent] = [
+            AlarmEvent(
+                type="SV", number=401, code="SV0401", message="IMPROPER V_READY OFF",
+                axis="1", occurred_at="2026-11-30T08:12:00+09:00", cleared_at="2026-11-30T08:20:10+09:00", active=False,
+            ),
+        ]
+        self.spindle_stats: list[SpindleStats] = [
+            SpindleStats(name="S1", samples=3, min_rpm=0, max_rpm=1200, avg_rpm=800.0,
+                         first_at="2026-11-30T09:00:00+09:00", last_at="2026-11-30T09:00:20+09:00"),
+        ]
+        self.spindle_samples: list[SpindleSample] = [
+            SpindleSample(recorded_at="2026-11-30T09:00:00+09:00", name="S1", actual_rpm=0),
+            SpindleSample(recorded_at="2026-11-30T09:00:10+09:00", name="S1", actual_rpm=1200),
+            SpindleSample(recorded_at="2026-11-30T09:00:20+09:00", name="S1", actual_rpm=1200),
+        ]
 
     def read_alarms(self) -> list[Alarm]:
-        return list(self.alarms)
+        return [a.model_copy() for a in self.alarms]
 
     def read_spindle_speeds(self) -> list[tuple[str, int]]:
         return list(self.spindles)
@@ -153,6 +205,16 @@ class FakeCollector:
     def _byte(self, adr_type: str, number: int) -> int:
         """未設定のアドレスはアドレス番号から決まる値を返す（毎回同じ値になる）。"""
         return self.pmc_memory.get(adr_type, {}).get(number, number % 256)
+
+    def read_alarm_history(self, since: str, limit: int) -> list[AlarmEvent]:
+        return [e.model_copy() for e in self.alarm_events][:limit]
+
+    def read_spindle_history(
+        self, since: str, spindle: str | None, limit: int
+    ) -> tuple[list[SpindleStats], list[SpindleSample]]:
+        stats = [s for s in self.spindle_stats if spindle in (None, s.name)]
+        samples = [s for s in self.spindle_samples if spindle in (None, s.name)][-limit:]
+        return stats, samples
 
 
 def create_collector() -> CncCollector:
