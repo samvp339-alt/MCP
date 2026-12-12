@@ -176,6 +176,22 @@ class FocasBackend:
             self._handle = None
             logger.info("disconnected from CNC")
 
+    def _drop_handle(self) -> None:
+        """通信エラーになったハンドルを解放して捨てる（次の要求で接続し直す）。
+
+        EW_SOCKET / EW_HANDLE のあとも cnc_freelibhndl でハンドルを解放する。解放しないと、
+        CNC の電源断や LAN の断が繰り返されるたびに DLL 側のハンドルが残り、上限に達すると
+        接続できなくなるおそれがあるため。解放の失敗（すでに無効なハンドル）は無視する。
+        ※実機・CNC GUIDE で、切断後の cnc_freelibhndl がすぐ返ることを確認すること（README の確認項目 4）。
+        """
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        try:
+            self._lib.disconnect(handle)
+        except Exception as e:  # noqa: BLE001 - 解放の失敗で読み取りのエラーを隠さない
+            logger.debug("cnc_freelibhndl failed (ignored): %s", e)
+
     def _call(self, fn):
         """fn(handle) を実行する。使用中のハンドルで通信エラーなら、再接続して 1 回だけ再試行する。
 
@@ -191,7 +207,7 @@ class FocasBackend:
                 return fn(handle)
             except FocasError as e:
                 if e.code in RECONNECT_CODES:
-                    self._handle = None  # 無効なハンドルなので解放はしない
+                    self._drop_handle()
                     fast = self._clock() - started < RETRY_FAST_FAIL_SEC
                     if attempt == 1 and fast:
                         logger.warning("%s; reconnecting", e)

@@ -168,8 +168,9 @@ class Fwlib:
         self._check("cnc_allclibhndl3", ret)
         return handle.value
 
-    def disconnect(self, handle: int) -> None:
-        self._dll.cnc_freelibhndl(handle)
+    def disconnect(self, handle: int) -> int:
+        """ハンドルを解放する。戻り値は FOCAS の戻り値（無効なハンドルなら EW_HANDLE。例外にはしない）。"""
+        return self._dll.cnc_freelibhndl(handle)
 
     # --- アラーム -------------------------------------------------------------
 

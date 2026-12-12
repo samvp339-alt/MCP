@@ -310,3 +310,46 @@ def test_slow_communication_error_is_not_retried(backend):
     del lib.read_pmc_range  # 元に戻す（クラスのメソッド）
     assert b.read_pmc("R", 0, "byte", 1) == [7]
     assert lib.connects == 2
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_handle_is_freed_after_communication_error(backend, slow):
+    """通信エラーになったハンドルは cnc_freelibhndl で解放してから捨てる（DLL 側にハンドルを残さない）。"""
+    b, lib, clock = backend
+    lib.up = True
+    assert b.read_pmc("R", 0, "byte", 1) == [7]
+    freed = []
+    lib.disconnect = freed.append
+
+    if slow:
+        def fail(*args):
+            clock["t"] += 10
+            raise FocasError("pmc_rdpmcrng", EW_SOCKET)
+
+        lib.read_pmc_range = fail
+        with pytest.raises(BackendError):
+            b.read_pmc("R", 0, "byte", 1)
+    else:
+        lib.fail_handle_once = True
+        assert b.read_pmc("R", 0, "byte", 1) == [7]  # 解放して再接続し、読み直す
+    assert freed == [1]
+
+
+def test_free_failure_does_not_hide_read_error(backend):
+    b, lib, clock = backend
+    lib.up = True
+    b.read_pmc("R", 0, "byte", 1)
+
+    def broken_free(handle):
+        raise OSError("access violation")
+
+    def fail(*args):
+        clock["t"] += 10
+        raise FocasError("pmc_rdpmcrng", EW_SOCKET)
+
+    lib.disconnect = broken_free
+    lib.read_pmc_range = fail
+    with pytest.raises(BackendError) as e:
+        b.read_pmc("R", 0, "byte", 1)
+    assert e.value.code == "EW_SOCKET"  # 解放の失敗ではなく、読み取りのエラーを返す
+    assert b._handle is None

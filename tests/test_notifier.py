@@ -495,3 +495,82 @@ def test_flush_pending_does_not_send(fake, tmp_path):
     assert notifier.flush_pending() is False
     assert sink.tried == []
     assert len(list((tmp_path / "failed").iterdir())) == 3
+
+
+# ---------------------------------------------------------------------------
+# 状態ファイルの書き込み・遅れて送った日報の表示
+# ---------------------------------------------------------------------------
+
+
+def test_state_file_is_not_corrupted_when_write_fails(fake, tmp_path, monkeypatch):
+    """置き換えの前に失敗しても、前の状態ファイルはそのまま残る（壊れた JSON を残さない）。"""
+    import os
+
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_report_at": T0.isoformat()}), encoding="utf-8")
+    notifier = Notifier(fake, [ListSink()], report_times=[time(8)], clock=Clock(T0), state_path=state)
+
+    def crash(src, dst):
+        raise OSError("ディスクがいっぱいです")
+
+    monkeypatch.setattr(os, "replace", crash)
+    notifier._save_last_report(T0 + timedelta(hours=1))
+    assert json.loads(state.read_text(encoding="utf-8")) == {"last_report_at": T0.isoformat()}
+
+    monkeypatch.undo()
+    notifier._save_last_report(T0 + timedelta(hours=1))
+    saved = json.loads(state.read_text(encoding="utf-8"))["last_report_at"]
+    assert saved == "2026-12-12T08:00:00+09:00"
+
+
+def test_missed_report_is_marked_late(fake, tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_report_at": (T0 - timedelta(days=1)).replace(hour=20).isoformat()}), encoding="utf-8")
+    clock = Clock(T0.replace(hour=9))  # 08:00 の定時を逃して 09:00 に起動
+    sink = ListSink()
+    notifier = Notifier(fake, [sink], report_times=[time(8), time(20)], clock=clock, state_path=state)
+    notifier.tick()
+    _, title, body = sink.sent[0]
+    assert title.startswith("[ダミー] [遅れて送信] 引き継ぎ・日報")
+    lines = body.splitlines()
+    assert lines[0].startswith("# 引き継ぎ・日報")
+    assert lines[2] == (
+        "> 定時（12/12 08:00）の引き継ぎ・日報を、12/12 09:00 に遅れて送っています（通知プロセスが止まっていたため）。"
+        "期間は前回の送信（12/11 20:00）からです。"
+    )
+
+    clock.now = T0.replace(hour=20)
+    notifier.tick()
+    assert "[遅れて送信]" not in sink.sent[1][1]  # 次の定時は通常どおり
+
+
+def test_report_delayed_by_collector_is_marked_late(fake):
+    """収集ツールを読めずに定時から 10 分以上遅れたときも、遅れて送ったことを示す。"""
+
+    class Down(FakeCollector):
+        down = True
+
+        def read_alarm_history(self, since, limit):
+            if self.down:
+                raise CncError("EW_SOCKET")
+            return super().read_alarm_history(since, limit)
+
+    collector = Down()
+    collector.alarms = []
+    notifier, sink, clock = make(collector, report_times=[time(8)])
+    clock.now = T0.replace(hour=8)
+    notifier.tick()
+    assert sink.sent == []
+    collector.down = False
+    clock.advance(minutes=15)
+    notifier.tick()
+    _, title, body = sink.sent[0]
+    assert title.startswith("[ダミー] [遅れて送信]")
+    assert "定時に収集ツールから読めなかったため" in body
+
+
+def test_report_slightly_late_is_not_marked(fake):
+    notifier, sink, clock = make(fake, report_times=[time(8)])
+    clock.now = T0.replace(hour=8, minute=9)
+    notifier.tick()
+    assert "[遅れて送信]" not in sink.sent[0][1]

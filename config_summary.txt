@@ -59,12 +59,13 @@ alarm_types_path  ALARM_TYPES_PATH   data/alarm_types.csv（アラーム種別�
 項目                   環境変数               既定値 / 現在値
 ---------------------  ---------------------  ----------------
 notify_poll_interval   NOTIFY_POLL_INTERVAL   10 [秒]（アラームを確認する間隔）
-notify_cooldown        NOTIFY_COOLDOWN        300 [秒]（同じコードを再通知しない時間）
+notify_cooldown        NOTIFY_COOLDOWN        300 [秒]（同じアラーム（コードと軸）を再通知しない時間）
 notify_down_after      NOTIFY_DOWN_AFTER      300 [秒]（続けて読めなければ「監視停止」を通知。0 で無効）
 notify_dir             NOTIFY_DIR             data/reports（Markdown で保存。空で保存しない）
 notify_webhook_url     NOTIFY_WEBHOOK_URL     未設定（Teams / Slack など。未設定なら外部へ送らない）
 notify_webhook_format  NOTIFY_WEBHOOK_FORMAT  text  (text = {"text": 本文} / teams = Adaptive Card)
 notify_report_times    NOTIFY_REPORT_TIMES    未設定（例: 08:00,20:00。前の時刻からの分を集計）
+notify_state_path      NOTIFY_STATE_PATH      data/notifier_state.json（日報を最後に送った時刻。逃した定時の検出。空で無効）
 起動オプション: --report-now [--hours 8] / --investigate-now / --notify-existing
 
 CNC データ収集ツール (cnc_collector) の設定 ※.env は読まない。環境変数またはオプションで指定
@@ -228,6 +229,12 @@ streamable-http: src/http_auth.py の Bearer トークン認証で包み、uvico
   - 定時の引き継ぎ・日報: NOTIFY_REPORT_TIMES の時刻に、前の時刻からの分（傾向を含む）
   - 監視停止 / 監視再開 : NOTIFY_DOWN_AFTER 秒続けて読めないとき / 読めるようになったとき
 送り先: ファイル（NOTIFY_DIR）と Webhook（NOTIFY_WEBHOOK_URL）
+再送  : 送れなければ次の確認で再送（60 秒から間隔を伸ばし、最大 5 回）。止まっている送り先には 1 回の確認で 1 回だけ送る
+        （アラームの確認を先に行うので、検知は遅れない）。それでも送れなければ NOTIFY_DIR/failed/ に保存し ERROR を出す
+        終了時に残った再送待ちも failed/ に保存する（送り直さない）。※保全担当が failed/ を定期的に確認する
+定時  : 日報を最後に送った時刻を NOTIFY_STATE_PATH に残す（一時ファイルに書いて置き換える）。
+        止まっていて定時を逃したら、起動後に前回からの分（最大 7 日）を送る
+        遅れて送った日報（逃した・10 分以上遅れた）は、タイトルに [遅れて送信]、本文の先頭に理由を書く
 エラー: 想定外のエラーでも常駐を止めない（ログに残して次の確認で再試行）
 ※通知プロセス自体の停止は知らせられない。Windows サービスの回復設定などで再起動する（未設定）
 

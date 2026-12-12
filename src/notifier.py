@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 from collections.abc import Callable
@@ -47,6 +48,7 @@ SEND_MAX_ATTEMPTS = 5  # 送信を試す回数（初回を含む）。超えた�
 SEND_RETRY_INTERVAL = 60  # 再送の間隔 [秒]（失敗が続くたびに伸ばす: 60, 120, 180 …）
 SEND_MAX_PENDING = 100  # 再送待ちの上限（超えたら古いものから failed に保存する）
 MAX_CATCHUP_HOURS = 24 * 7  # 定時を逃したときにまとめて集計する最大の時間
+LATE_REPORT_MIN = 10  # 定時からこの分数以上遅れて送る日報は「遅れて送信」と表示する
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +252,7 @@ class Notifier:
 
         now = clock()
         self._next_report = next_report_at(self.report_times, now)
+        self._missed_report = False  # 通知プロセスが止まっていて定時を逃した（起動時に検出）
         self._last_report_at = self._load_last_report()
         if self.state_path and self._last_report_at is None:
             self._save_last_report(now)  # 初回の起動。ここから先に逃した定時を検出できるようにする
@@ -262,6 +265,7 @@ class Notifier:
                     missed.strftime("%m/%d %H:%M"), self._last_report_at.strftime("%m/%d %H:%M"),
                 )
                 self._next_report = missed
+                self._missed_report = True
 
     # --- 送信 -----------------------------------------------------------------
 
@@ -355,9 +359,15 @@ class Notifier:
         self._last_report_at = at
         if self.state_path is None:
             return
+        # 一時ファイルに書いてから置き換える（書き込みの途中で落ちても、壊れたファイルを残さない）
+        tmp = self.state_path.with_name(self.state_path.name + ".tmp")
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            self.state_path.write_text(json.dumps({"last_report_at": iso(at)}), encoding="utf-8")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"last_report_at": iso(at)}))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.state_path)
         except OSError as e:
             logger.warning("状態ファイルに書けません: %s: %s", self.state_path, e)
 
@@ -483,7 +493,8 @@ class Notifier:
 
     # --- 引き継ぎ・日報 -------------------------------------------------------
 
-    def send_report(self, hours: float, now: datetime | None = None) -> bool:
+    def send_report(self, hours: float, now: datetime | None = None, late_note: str | None = None) -> bool:
+        """引き継ぎ・日報を作って送る。late_note があれば「遅れて送信」と表示し、本文の先頭に理由を書く。"""
         now = now or self.clock()
         try:
             report = make_shift_report(self.collector, hours, now=now)
@@ -491,11 +502,29 @@ class Notifier:
             self._cnc_failed("引き継ぎ・日報の作成", e)
             return False
         self._cnc_ok()
-        title = report.report.splitlines()[0].removeprefix("# ")
+        lines = report.report.splitlines()
+        title = lines[0].removeprefix("# ")
+        body = report.report
+        if late_note:
+            title = "[遅れて送信] " + title
+            body = "\n".join([lines[0], "", f"> {late_note}", *lines[1:]])
         if report.source == "fake":
             title = "[ダミー] " + title
-        self.send("report", title, report.report, now)
+        self.send("report", title, body, now)
         return True
+
+    def _late_note(self, now: datetime) -> str | None:
+        """定時より遅れて送るときの説明（遅れていなければ None）。"""
+        scheduled = self._next_report
+        if scheduled is None:
+            return None
+        when = f"定時（{fmt_time(iso(scheduled))}）の引き継ぎ・日報を、{fmt_time(iso(now))} に遅れて送っています"
+        if self._missed_report:
+            since = f"前回の送信（{fmt_time(iso(self._last_report_at))}）" if self._last_report_at else "前回の定時"
+            return f"{when}（通知プロセスが止まっていたため）。期間は{since}からです。"
+        if now - scheduled >= timedelta(minutes=LATE_REPORT_MIN):
+            return f"{when}（定時に収集ツールから読めなかったため）。期間は遅れた分を含みます。"
+        return None
 
     def check_report(self, now: datetime | None = None) -> bool:
         """定時を過ぎていれば引き継ぎ・日報を送る。失敗したら次の確認で再試行する。"""
@@ -509,8 +538,9 @@ class Notifier:
         if self._last_report_at is not None:
             since_last = (now - self._last_report_at).total_seconds() / 3600
             hours = max(hours, min(since_last, MAX_CATCHUP_HOURS))
-        if not self.send_report(hours, now):
+        if not self.send_report(hours, now, late_note=self._late_note(now)):
             return False
+        self._missed_report = False
         self._save_last_report(now)
         self._next_report = next_report_at(self.report_times, now)
         return True

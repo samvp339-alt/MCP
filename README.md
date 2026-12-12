@@ -197,9 +197,9 @@ MCP サーバは質問されたときにしか動かないため、自動で知�
 収集ツールを一定間隔（`NOTIFY_POLL_INTERVAL`、既定 10 秒）で確認し、次のものを送ります。
 
 - **新しいアラームが出たとき**: 自動調査の報告文。内容は `cnc_investigate_alarms` と同じで、解説、直近 24 時間 / 7 日の発生回数、前回の発生、`signals` 列の PMC 信号の ON / OFF、主軸の様子です。
-  起動時にすでに出ていたアラームは通知しません（`--notify-existing` で通知します）。同じコードは `NOTIFY_COOLDOWN`（既定 300 秒）の間、再通知しません。
-- **`NOTIFY_REPORT_TIMES` の時刻**: 前の時刻からの引き継ぎ・日報（過去 7 日間と比べた傾向を含む）。
-- **監視の停止・再開**: 収集ツールまたは CNC を `NOTIFY_DOWN_AFTER`（既定 300 秒、0 で無効）続けて読めなければ「監視停止」、読めるようになったら「監視再開」を送ります。「通知が来ない＝異常なし」と誤解されないようにするためです。通知プロセス自体が止まった場合は知らせられないので、Windows サービスの回復設定などで再起動してください。たとえば `08:00,20:00` なら、08:00 に 20:00 からの 12 時間分を送ります。時刻が 1 つなら 24 時間分です。
+  起動時にすでに出ていたアラームは通知しません（`--notify-existing` で通知します）。同じアラーム（コードと軸が同じもの）は `NOTIFY_COOLDOWN`（既定 300 秒）の間、再通知しません。別の軸で出たものは通知します。
+- **`NOTIFY_REPORT_TIMES` の時刻**: 前の時刻からの引き継ぎ・日報（過去 7 日間と比べた傾向を含む）。たとえば `08:00,20:00` なら、08:00 に 20:00 からの 12 時間分を送ります。時刻が 1 つなら 24 時間分です。
+- **監視の停止・再開**: 収集ツールまたは CNC を `NOTIFY_DOWN_AFTER`（既定 300 秒、0 で無効）続けて読めなければ「監視停止」、読めるようになったら「監視再開」を送ります。「通知が来ない＝異常なし」と誤解されないようにするためです。通知プロセス自体が止まった場合は知らせられないので、Windows サービスの回復設定などで再起動してください。
 
 想定外のエラーが出ても常駐は止まりません（ログに残して次の確認で再試行します）。
 自動調査に失敗した場合も、アラームのコードとメッセージだけは通知します。
@@ -210,6 +210,23 @@ MCP サーバは質問されたときにしか動かないため、自動で知�
 |---|---|---|
 | ファイル | `NOTIFY_DIR`（既定 `data/reports`、空で無効） | `20261212_101500_alarm_PS0010.md` のような Markdown を保存 |
 | Webhook | `NOTIFY_WEBHOOK_URL`、`NOTIFY_WEBHOOK_FORMAT` | `text` = `{"text": 本文}`（Slack の Incoming Webhook など）/ `teams` = Adaptive Card（Teams の「Webhook 要求を受信したとき」ワークフロー） |
+
+#### 送れなかった通知と、逃した定時
+
+- **送信に失敗したら再送します。** Webhook に届かないときなどは、次の確認のときに送り直します
+  （間隔は 60 秒・120 秒・180 秒…と伸ばし、初回を含めて最大 5 回）。送り先が止まっている間も、
+  1 回の確認で待つのは送り先ごとに 1 回だけなので、アラームの検知は遅れません。
+- **それでも送れなければ `NOTIFY_DIR/failed/` に保存します**（既定 `data/reports/failed/`）。ログには ERROR が出ます。
+  通知プロセスを止めたときに残っていた再送待ちも、ここに保存します。
+  **保全担当は、`failed` フォルダにファイルが増えていないかを定期的に確認してください。**
+  ファイルの先頭に、送り先・理由・最後のエラーが書かれています。`NOTIFY_DIR` を空にしているとファイルには残らず、ログだけになります。
+- **逃した定時の日報は、起動後にまとめて送ります。** 日報を最後に送った時刻を `NOTIFY_STATE_PATH`
+  （既定 `data/notifier_state.json`、空で無効）に残しています。通知プロセスが止まっていて定時を逃したときは、
+  起動後すぐに、前回送ってから今までの分（最大 7 日）を送ります。
+- **遅れて送った日報には `[遅れて送信]` と付きます。** 通知プロセスが止まっていたときと、定時に収集ツールから読めず
+  10 分以上遅れたときです。本文の先頭に、本来の定時と遅れた理由が書かれます。
+- `--report-now` / `--investigate-now`（1 回だけの実行）は再送しません。送れなかったものは `failed/` に保存して、
+  終了コード 1 で終わります。タスク スケジューラで動かすときは、失敗時の再実行を設定してください。
 
 調査と集計は LLM を使わず、収集データと CSV だけで決まった手順で作ります。
 そのため Webhook を設定しなければ、データは PC の外に出ません。
@@ -245,6 +262,22 @@ uv run python -m cnc_collector --backend fake --db ""
 CNC に接続できないときは、5 秒から倍々で最大 30 秒まで待ってから再接続します。待っている間は、接続を試さずにすぐエラー（`EW_SOCKET`）を返します。
 これは、CNC の電源が切れている間に接続のタイムアウト待ちで収集ツールがふさがり、MCP サーバの要求がタイムアウトするのを防ぐためです。
 
+使用中の接続で通信エラー（`EW_SOCKET` / `EW_HANDLE`）が出たときは、そのハンドルを `cnc_freelibhndl` で解放してから捨てます。
+エラーがすぐに返ってきたとき（1 秒未満）だけ、その場で再接続して 1 回読み直します。タイムアウトまで待ってから失敗したときは
+すぐにエラーを返し、次の要求で接続し直します（1 回の要求にかかるのは最悪でも `CNC_TIMEOUT` + 1 秒ほど）。
+
+#### 実機・CNC GUIDE での確認項目（未実施）
+
+FOCAS2 の部分（`cnc_collector/focas.py`）は、まだ実際の CNC GUIDE / 実機で確認していません。本番で使う前に、次の項目を確認して結果を残してください。
+
+| # | 確認すること | 見るところ |
+|---|---|---|
+| 1 | アラームの読み取り（複数件・軸のあるもの・メッセージの文字化け） | `/alarms` と CNC の画面が一致する |
+| 2 | 主軸名と実回転数（主軸が 2 つ以上の機械を含む） | `/spindles` と CNC の画面が一致する |
+| 3 | PMC の byte / word / long（X・Y・R・D）。範囲外のアドレスは `EW_NUMBER` | `/pmc` とラダーの画面が一致する |
+| 4 | CNC GUIDE の停止・LAN ケーブルを抜く → 戻す。を 20 回以上繰り返したあとも接続できる | 通信エラーのあとの `cnc_freelibhndl` がすぐ返り、ハンドルが残らない |
+| 5 | 切断中の 1 回の要求にかかる時間が `COLLECTOR_TIMEOUT` より短い | MCP 側がタイムアウトせず、`EW_SOCKET` の案内が出る |
+
 `fwlibe1.dll` など Fwlib32.dll が使う DLL は、Fwlib32.dll と同じフォルダに置いてください。
 FOCAS2 の DLL は FANUC の配布物なのでリポジトリには含めません（`.gitignore` で除外）。
 
@@ -278,7 +311,7 @@ FOCAS2 の DLL は FANUC の配布物なのでリポジトリには含めませ�
 ### 設定
 
 MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`、`COLLECTOR_TOKEN`、`ALARM_GUIDE_PATH`、`PMC_SIGNALS_PATH`、`ALARM_TYPES_PATH`、`MCP_HTTP_HOST`、`MCP_HTTP_PORT`、`MCP_AUTH_TOKEN`
-通知プロセス（`.env`）: `NOTIFY_POLL_INTERVAL`、`NOTIFY_COOLDOWN`、`NOTIFY_DOWN_AFTER`、`NOTIFY_DIR`、`NOTIFY_WEBHOOK_URL`、`NOTIFY_WEBHOOK_FORMAT`、`NOTIFY_REPORT_TIMES`
+通知プロセス（`.env`）: `NOTIFY_POLL_INTERVAL`、`NOTIFY_COOLDOWN`、`NOTIFY_DOWN_AFTER`、`NOTIFY_DIR`、`NOTIFY_WEBHOOK_URL`、`NOTIFY_WEBHOOK_FORMAT`、`NOTIFY_REPORT_TIMES`、`NOTIFY_STATE_PATH`
 収集ツール側（環境変数またはオプション）: `COLLECTOR_HOST`、`COLLECTOR_TOKEN`、`COLLECTOR_PORT`、`COLLECTOR_BACKEND`、`FOCAS_DLL_PATH`、`CNC_HOST`、`CNC_PORT`、`CNC_TIMEOUT`、`COLLECTOR_DB`、`COLLECTOR_RECORD_INTERVAL`、`COLLECTOR_RETENTION_DAYS`
 
 ## ツールの追加
