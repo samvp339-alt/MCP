@@ -193,6 +193,7 @@ class Notifier:
         self._last_sent: dict[str, datetime] = {}  # コード → 最後に通知した日時
         self._next_report = next_report_at(self.report_times, clock())
         self._failing: str | None = None  # 収集ツールを読めない間のエラー（ログを 1 回だけ出す）
+        self._unexpected: dict[str, str] = {}  # 確認ごとの想定外のエラー（ログを 1 回だけ出す）
 
     # --- 送信 -----------------------------------------------------------------
 
@@ -246,6 +247,11 @@ class Notifier:
             self._cnc_failed("アラームの調査", e)
             self._known -= new  # 次の確認で調査し直す
             return False
+        except Exception:
+            # 調査が想定外のエラーで失敗しても、アラームが出たことだけは必ず知らせる
+            logger.exception("アラームの調査に失敗しました。アラームだけを通知します")
+            self._send_plain(alarms, new, now)
+            return True
         result.investigations = [i for i in result.investigations if (i.alarm.code, i.alarm.axis or "") in new]
         result.count = len(result.investigations)
         if not result.investigations:  # 調査までの間に解除された
@@ -262,6 +268,22 @@ class Notifier:
         for code, _ in new:
             self._last_sent[code] = now
         return True
+
+    def _send_plain(self, alarms, new: set[tuple[str, str]], now: datetime) -> None:
+        """調査なしで、新しいアラームのコードとメッセージだけを送る。"""
+        targets = [a for a in alarms if (a.code, a.axis or "") in new]
+        first = targets[0]
+        title = f"アラーム発生: {first.code} {first.message}"
+        if len(targets) > 1:
+            title += f" ほか {len(targets) - 1} 件"
+        if self.collector.source == "fake":
+            title = "[ダミー] " + title
+        lines = [f"# {title}", ""]
+        lines += [f"- {a.code} {a.message}" + (f"（軸 {a.axis}）" if a.axis else "") for a in targets]
+        lines += ["", "※ 自動調査に失敗したため、アラームだけを通知しています（通知プロセスのログを確認してください）。"]
+        self.send(f"alarm_{first.code}", title, "\n".join(lines), now)
+        for code, _ in new:
+            self._last_sent[code] = now
 
     # --- 引き継ぎ・日報 -------------------------------------------------------
 
@@ -293,9 +315,19 @@ class Notifier:
         return True
 
     def tick(self) -> None:
+        """アラームと定時を確認する。想定外のエラーが出てもログに残して続ける（常駐を止めない）。"""
         now = self.clock()
-        self.check_alarms(now)
-        self.check_report(now)
+        for name, check in (("アラームの確認", self.check_alarms), ("引き継ぎ・日報", self.check_report)):
+            try:
+                check(now)
+            except Exception as e:  # noqa: BLE001 - 常駐プロセスはどんなエラーでも止めない
+                key = f"{type(e).__name__}: {e}"
+                if self._unexpected.get(name) != key:  # 同じエラーのトレースバックは 1 回だけ出す
+                    logger.exception("%s で想定外のエラーが起きました（次の確認で再試行します）", name)
+                    self._unexpected[name] = key
+            else:
+                if self._unexpected.pop(name, None):
+                    logger.info("%s が回復しました", name)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

@@ -75,6 +75,10 @@ class AlarmEvent(Alarm):
     occurred_at: str = Field(description="発生を検出した日時（ISO 8601）")
     cleared_at: str | None = Field(default=None, description="解除を検出した日時（発生中なら null）")
     active: bool = Field(description="今も発生中なら true")
+    interrupted: bool = Field(
+        default=False, description="CNC を読めなくなったため、最後に読めた時刻で区切った記録（本当に解除されたかは不明）"
+    )
+    continued: bool = Field(default=False, description="CNC を読めなかった時間の前から続いていた（新しい発生ではない）")
 
 
 class AlarmHistoryResult(BaseModel):

@@ -336,6 +336,8 @@ def cnc_read_alarm_history(
 
     返す内容: アラームごとのコード・メッセージ・解説、発生日時 occurred_at、
     解除日時 cleared_at（発生中なら null で active=true）。新しい順。
+    interrupted=true は CNC を読めなくなったため最後に読めた時刻で区切った記録（解除されたとは限らない）、
+    continued=true は読めなかった時間の前からの続き（新しい発生として数えない）。
 
     使わない場面: 今のアラームだけを知りたいとき（cnc_read_alarms を使う）。
     注意: 記録は収集ツールの記録間隔（既定 10 秒）ごとなので、それより短いアラームは残らないことがある。
@@ -504,7 +506,8 @@ def cnc_training_quiz(
             notes.append(f"履歴を読めないため、よく出るアラームを優先せずに出題しました: {e}")
     counts: dict[str, int] = {}
     for e in events:
-        counts[e.code] = counts.get(e.code, 0) + 1
+        if not e.continued:
+            counts[e.code] = counts.get(e.code, 0) + 1
     frequent = sorted(counts, key=lambda c: (-counts[c], c))
     questions, quiz_notes = make_quiz(get_reference().alarm_guides(), frequent, count, seed)
     if source == "fake":

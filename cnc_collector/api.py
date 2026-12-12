@@ -112,9 +112,14 @@ class CollectorServer(HTTPServer):
             spindles = self.backend.read_spindles()
         except BackendError as e:
             # CNC が止まっている間はずっと失敗するので、状態が変わったときだけログに出す
-            if str(e) != self._last_record_error:
+            if self._last_record_error is None:
+                closed = self.history.mark_unreadable()
                 logger.warning("履歴の記録に失敗しました（CNC から読めません）: %s", e)
-                self._last_record_error = str(e)
+                if closed:
+                    logger.info("発生中のアラーム %d 件を、最後に読めた時刻で区切りました", closed)
+            elif str(e) != self._last_record_error:
+                logger.warning("履歴の記録に失敗しています: %s", e)
+            self._last_record_error = str(e)
             return
         if self._last_record_error:
             logger.info("履歴の記録を再開しました")

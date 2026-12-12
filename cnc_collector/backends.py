@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from cnc_collector.focas import RECONNECT_CODES, FocasError, Fwlib
 
@@ -109,29 +110,62 @@ class FakeBackend:
         pass
 
 
+# 接続に失敗したあと、次に接続を試すまでの待ち時間 [秒]（失敗が続くたびに 2 倍、上限あり）
+RECONNECT_BACKOFF_MIN = 5.0
+RECONNECT_BACKOFF_MAX = 30.0
+
+
 class FocasBackend:
     """FOCAS2 で CNC から読む。
 
-    接続ハンドルは使い回し、通信エラー時は 1 回だけ再接続して再試行する。
+    接続ハンドルは使い回し、使用中のハンドルで通信エラーが出たら 1 回だけ再接続して再試行する。
+    接続そのものに失敗したら、待ち時間（5 秒から倍々、最大 30 秒）が過ぎるまで接続を試さず、
+    すぐにエラーを返す。CNC の電源が切れている間、接続のタイムアウト待ちで収集ツールが
+    ふさがり、MCP サーバからの要求がタイムアウトするのを防ぐため。
     FOCAS のハンドルはスレッドをまたいで使わないこと（api.py はシングルスレッドで動かす）。
     """
 
     source = "focas"
 
-    def __init__(self, dll_path: str, cnc_host: str, cnc_port: int, timeout: int) -> None:
-        self._lib = Fwlib(dll_path)
+    def __init__(self, dll_path: str, cnc_host: str, cnc_port: int, timeout: int, lib: Fwlib | None = None) -> None:
+        self._lib = lib or Fwlib(dll_path)
         self._host = cnc_host
         self._port = cnc_port
         self._timeout = timeout
         self._handle: int | None = None
+        self._clock = time.monotonic
+        self._backoff = 0.0
+        self._retry_at = 0.0
+        self._connect_error: FocasError | None = None
 
     def describe(self) -> str:
         return f"focas {self._host}:{self._port}"
 
     def _connect(self) -> int:
-        if self._handle is None:
-            logger.info("connecting to CNC %s:%s", self._host, self._port)
+        """ハンドルを返す。接続に失敗したら BackendError（待ち時間中は接続を試さない）。"""
+        if self._handle is not None:
+            return self._handle
+        now = self._clock()
+        if self._connect_error is not None and now < self._retry_at:
+            e = self._connect_error
+            raise BackendError(f"CNC に接続できません（再接続を待っています）: {e}", e.name)
+        logger.info("connecting to CNC %s:%s", self._host, self._port)
+        try:
             self._handle = self._lib.connect(self._host, self._port, self._timeout)
+        except FocasError as e:
+            self._backoff = min(max(self._backoff * 2, RECONNECT_BACKOFF_MIN), RECONNECT_BACKOFF_MAX)
+            self._retry_at = self._clock() + self._backoff
+            if self._connect_error is None:
+                logger.warning(
+                    "CNC に接続できません。%.0f 秒後から再接続を試します（失敗が続くと最大 %.0f 秒間隔）: %s",
+                    self._backoff, RECONNECT_BACKOFF_MAX, e,
+                )
+            self._connect_error = e
+            raise BackendError(f"CNC に接続できません: {e}", e.name) from e
+        if self._connect_error is not None:
+            logger.info("CNC に再接続しました")
+        self._backoff = 0.0
+        self._connect_error = None
         return self._handle
 
     def close(self) -> None:
@@ -141,10 +175,11 @@ class FocasBackend:
             logger.info("disconnected from CNC")
 
     def _call(self, fn):
-        """fn(handle) を実行する。通信エラーなら再接続して 1 回だけ再試行する。"""
+        """fn(handle) を実行する。使用中のハンドルで通信エラーなら、再接続して 1 回だけ再試行する。"""
         for attempt in (1, 2):
+            handle = self._connect()  # 接続の失敗は BackendError（再試行しない）
             try:
-                return fn(self._connect())
+                return fn(handle)
             except FocasError as e:
                 if e.code in RECONNECT_CODES and attempt == 1:
                     logger.warning("%s; reconnecting", e)

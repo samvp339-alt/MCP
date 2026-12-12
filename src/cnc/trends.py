@@ -37,6 +37,8 @@ def _alarm_trends(
     base: dict[str, int] = {}
     messages: dict[str, str] = {}
     for e in events:
+        if e.continued:  # CNC を読めなかった時間の前からの続きは、新しい発生として数えない
+            continue
         occurred = _parse(e.occurred_at)
         if occurred >= start:
             recent[e.code] = recent.get(e.code, 0) + 1
