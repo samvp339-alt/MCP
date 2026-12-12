@@ -401,3 +401,97 @@ def test_previous_report_at():
     assert previous_report_at(times, T0) == (T0 - timedelta(days=1)).replace(hour=20)
     assert previous_report_at(times, T0.replace(hour=8)) == T0.replace(hour=8)
     assert previous_report_at([], T0) is None
+
+
+# ---------------------------------------------------------------------------
+# 送り先が止まっていても、確認が遅れない
+# ---------------------------------------------------------------------------
+
+
+class CountingSink:
+    """down の間は失敗する送り先。試した回数と種別を記録する。"""
+
+    def __init__(self, name, down=True):
+        self.name = name
+        self.down = down
+        self.tried = []
+        self.sent = []
+
+    def send(self, kind, title, body, at):
+        self.tried.append(kind)
+        if self.down:
+            raise OSError("タイムアウト（10 秒）")
+        self.sent.append(kind)
+
+    def __str__(self):
+        return self.name
+
+
+def test_retry_tries_a_down_sink_only_once_per_tick(fake):
+    """再送待ちが溜まっていても、止まっている送り先には 1 回の確認で 1 回しか送らない（タイムアウトを何度も待たない）。"""
+    from src.notifier import SEND_RETRY_INTERVAL
+
+    sink = CountingSink("webhook:down")
+    clock = Clock(T0)
+    notifier = Notifier(fake, [sink], clock=clock)
+    for i in range(20):
+        notifier.send(f"alarm_X{i:04d}", "t", "b", T0)
+    assert len(notifier.pending) == 20
+    sink.tried.clear()
+
+    clock.advance(seconds=SEND_RETRY_INTERVAL)
+    notifier.tick()
+    assert len(sink.tried) == 1
+    notifier.tick()  # 次の確認でも 1 回だけ
+    assert len(sink.tried) == 2
+    assert len(notifier.pending) == 20  # あきらめずに順に再送を続ける
+
+
+def test_alarm_is_checked_before_retries(fake):
+    """新しいアラームの送信を、溜まった再送より先に行う。同じ確認の中で失敗した送り先には再送しない。"""
+    from src.notifier import SEND_RETRY_INTERVAL
+
+    sink = CountingSink("webhook:down")
+    clock = Clock(T0)
+    notifier = Notifier(fake, [sink], clock=clock)
+    notifier.tick()
+    for i in range(5):
+        notifier.send(f"report{i}", "t", "b", T0)
+    sink.tried.clear()
+
+    clock.advance(seconds=SEND_RETRY_INTERVAL)
+    fake.alarms = [PS0010]
+    notifier.tick()
+    assert sink.tried == ["alarm_PS0010"]  # アラームが最初。失敗したので再送はこの確認では試さない
+
+
+def test_other_sinks_keep_retrying_while_one_is_down(fake):
+    """止まっている送り先があっても、回復したほかの送り先の再送は続ける。"""
+    from src.notifier import SEND_RETRY_INTERVAL
+
+    down, recovered = CountingSink("webhook:down"), CountingSink("file:recovered")
+    clock = Clock(T0)
+    notifier = Notifier(fake, [down, recovered], clock=clock)
+    for i in range(3):
+        notifier.send(f"report{i}", "t", "b", T0)
+    assert len(notifier.pending) == 6
+
+    recovered.down = False
+    down.tried.clear()
+    clock.advance(seconds=SEND_RETRY_INTERVAL)
+    notifier.tick()
+    assert recovered.sent == ["report0", "report1", "report2"]
+    assert len(down.tried) == 1
+    assert len(notifier.pending) == 3
+
+
+def test_flush_pending_does_not_send(fake, tmp_path):
+    """終了の前は送り直さず保存だけする（止まっている送り先のタイムアウトで終了が遅れない）。"""
+    sink = CountingSink("webhook:down")
+    notifier = Notifier(fake, [sink], clock=Clock(T0), failed_dir=tmp_path / "failed")
+    for i in range(3):
+        notifier.send(f"report{i}", "t", "b", T0)
+    sink.tried.clear()
+    assert notifier.flush_pending() is False
+    assert sink.tried == []
+    assert len(list((tmp_path / "failed").iterdir())) == 3

@@ -245,6 +245,7 @@ class Notifier:
         self._down_notified = False  # 監視停止を通知したか
         self.failed_dir = Path(failed_dir) if failed_dir else None
         self.pending: list[PendingSend] = []  # 再送待ち
+        self._failed_sinks: set[int] = set()  # この確認の中で送れなかった送り先（id）
         self.state_path = Path(state_path) if state_path else None
 
         now = clock()
@@ -271,6 +272,7 @@ class Notifier:
             try:
                 sink.send(kind, title, body, at)
             except Exception as e:  # 送り先の失敗でプロセスは止めない
+                self._failed_sinks.add(id(sink))
                 logger.warning("%s への送信に失敗しました（%d 秒後に再送します）: %s", sink, SEND_RETRY_INTERVAL, e)
                 self._queue(PendingSend(
                     sink, kind, title, body, at, attempts=1,
@@ -283,15 +285,21 @@ class Notifier:
         self.pending.append(item)
 
     def retry_pending(self, now: datetime | None = None) -> int:
-        """再送の時刻が来た通知を送り直す。送れた件数を返す。"""
+        """再送の時刻が来た通知を送り直す。送れた件数を返す。
+
+        送信は同期で、止まっている送り先では 1 件ごとにタイムアウトまで待つ。そのため、
+        この確認の中で 1 回失敗した送り先には、残りを送らず次の確認に回す（1 回の確認で待つのは
+        送り先ごとに最大 1 回のタイムアウト）。ほかの送り先の再送はそのまま続ける。
+        """
         now = now or self.clock()
         sent = 0
         for item in list(self.pending):
-            if now < item.next_try:
+            if now < item.next_try or id(item.sink) in self._failed_sinks:
                 continue
             try:
                 item.sink.send(item.kind, item.title, item.body, item.at)
             except Exception as e:  # noqa: BLE001
+                self._failed_sinks.add(id(item.sink))
                 item.attempts += 1
                 item.error = str(e)
                 if item.attempts >= SEND_MAX_ATTEMPTS:
@@ -306,10 +314,11 @@ class Notifier:
         return sent
 
     def flush_pending(self) -> bool:
-        """終了の前に、再送待ちをもう 1 回だけ送り、送れなければ failed に保存する。すべて送れたら True。"""
-        for item in self.pending:
-            item.next_try = self.clock()
-        self.retry_pending()
+        """終了の前に、再送待ちを failed に保存する。再送待ちがなければ True。
+
+        止まっている送り先に送り直すと、件数 × タイムアウトだけ終了が遅れる（サービスの停止に
+        間に合わない）ので、ここでは送信を試さない。
+        """
         ok = not self.pending
         for item in self.pending:
             self._give_up(item, "終了するため")
@@ -509,7 +518,9 @@ class Notifier:
     def tick(self) -> None:
         """アラームと定時を確認する。想定外のエラーが出てもログに残して続ける（常駐を止めない）。"""
         now = self.clock()
-        checks = (("再送", self.retry_pending), ("アラームの確認", self.check_alarms), ("引き継ぎ・日報", self.check_report))
+        self._failed_sinks.clear()  # この確認の中で送れなかった送り先（再送で同じ送り先を何度も待たない）
+        # アラームの確認を最初に行う（送り先が止まっていて再送に時間がかかっても、検知を遅らせない）
+        checks = (("アラームの確認", self.check_alarms), ("引き継ぎ・日報", self.check_report), ("再送", self.retry_pending))
         for name, check in checks:
             try:
                 check(now)
