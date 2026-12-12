@@ -42,6 +42,7 @@ PMC_MAX_COUNT = 100
 PMC_MAX_ADDRESS = 65535  # pmc_rdpmcrng のアドレスは unsigned short
 HISTORY_MAX_LIMIT = 1000
 PURGE_INTERVAL_SEC = 3600
+REQUEST_TIMEOUT_SEC = 5  # クライアントが要求を送り終えるまで待つ時間
 
 
 class BadRequest(Exception):
@@ -104,18 +105,36 @@ class CollectorServer(HTTPServer):
         self._next_record = 0.0
         self._next_purge = 0.0
         self._last_record_error: str | None = None
+        self._service_errors: dict[str, str] = {}  # 記録・削除の想定外のエラー（ログを 1 回だけ出す）
 
     def service_actions(self) -> None:
-        """serve_forever() のループから呼ばれる（要求処理と同じスレッド）。"""
+        """serve_forever() のループから呼ばれる（要求処理と同じスレッド）。
+
+        ここで出た例外は serve_forever() を抜けて収集ツールが止まるので、すべて捕まえてログに残す
+        （DB のロック・ディスク不足などで記録に失敗しても、現在値の API は使えるようにする）。
+        """
         if self.history is None or self.record_interval <= 0:
             return
         now = time.monotonic()
         if now >= self._next_record:
             self._next_record = now + self.record_interval
-            self.record_once()
+            self._guarded("record", self.record_once)
         if self.retention_days > 0 and now >= self._next_purge:
             self._next_purge = now + PURGE_INTERVAL_SEC
-            self.history.purge(self.retention_days)
+            self._guarded("purge", lambda: self.history.purge(self.retention_days))
+
+    def _guarded(self, name: str, fn) -> None:
+        """fn を実行し、例外はログに残して続ける（同じエラーのトレースバックは 1 回だけ出す）。"""
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 - 常駐プロセスは止めない
+            key = f"{type(e).__name__}: {e}"
+            if self._service_errors.get(name) != key:
+                logger.exception("履歴の %s に失敗しました（次の間隔で再試行します）", name)
+                self._service_errors[name] = key
+        else:
+            if self._service_errors.pop(name, None):
+                logger.info("履歴の %s が回復しました", name)
 
     def record_once(self) -> None:
         """現在のアラームと主軸回転数を 1 回読み、履歴に記録する。"""
@@ -145,6 +164,10 @@ class CollectorServer(HTTPServer):
 
 class CollectorHandler(BaseHTTPRequestHandler):
     server: CollectorServer
+
+    # シングルスレッドなので、要求を送ってこない接続が 1 本あるだけで全体が止まる。
+    # ソケットの読み書きにタイムアウトを付け、その接続を切って次に進む。
+    timeout = REQUEST_TIMEOUT_SEC
 
     def do_GET(self) -> None:  # noqa: N802 (http.server の命名規則)
         url = urlsplit(self.path)

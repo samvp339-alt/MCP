@@ -211,3 +211,52 @@ async def test_shift_report_tool_reports_missing_history(tool_fake):
     cnc.set_collector(NoHistory())
     with pytest.raises(ToolError, match="HISTORY_DISABLED"):
         await mcp.call_tool("cnc_shift_report", {})
+
+
+# ---------------------------------------------------------------------------
+# コードの表記ゆれ・発生回数
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", ["PS10", "ps 10", "PS0010", " ps0010 "])
+def test_investigate_normalizes_alarm_code(fake, code):
+    """「PS10」でも、発生中の PS0010 を調べる（発生していないと誤って答えない）。"""
+    result = investigate_alarms(fake, code, now=NOW)
+    assert result.count == 1
+    assert result.investigations[0].alarm.code == "PS0010"
+
+
+def test_investigate_normalizes_past_alarm_code(fake):
+    result = investigate_alarms(fake, "sv401", now=NOW)  # 調査期間（7 日）より前なので見つからない
+    assert result.count == 0
+    assert "SV0401 は発生しておらず" in result.notes[-1]
+
+
+def test_investigate_counts_are_not_limited_by_history_limit(fake):
+    """履歴 API が件数の上限で古い記録を返さなくても、回数は収集ツールの集計（SQL）を使う。"""
+
+    class Truncated(FakeCollector):
+        def read_alarm_history(self, since, limit):
+            return super().read_alarm_history(since, limit)[:1]  # 最新の 1 件だけ
+
+    collector = Truncated()
+    collector.alarms, collector.alarm_events = fake.alarms, fake.alarm_events
+    inv = investigate_alarms(collector, now=NOW).investigations[0]
+    assert inv.count_24h == 3
+    assert inv.count_7d == 4
+    assert inv.occurred_at == at(10)
+
+
+def test_investigate_warns_when_counts_fall_back_to_truncated_history(fake, monkeypatch):
+    from src.cnc import analysis
+
+    class NoCounts(FakeCollector):
+        def read_alarm_counts(self, since, until=None):
+            raise CncError("NOT_FOUND: 不明なパスです")
+
+    monkeypatch.setattr(analysis, "HISTORY_LIMIT", 2)
+    collector = NoCounts()
+    collector.alarms, collector.alarm_events = fake.alarms, fake.alarm_events
+    result = investigate_alarms(collector, now=NOW)
+    assert any("実際より少ない" in n for n in result.notes)
+    assert result.investigations[0].count_7d is not None  # 履歴から数えた回数は出す

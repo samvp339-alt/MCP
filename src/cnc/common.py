@@ -7,10 +7,13 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 HISTORY_LIMIT = 1000  # 収集ツールの履歴 API の上限
 REPEAT_THRESHOLD = 3  # この回数以上を「繰り返し発生」とする（調査は 24 時間、日報・傾向は期間内）
+
+_CODE_RE = re.compile(r"^([A-Z]+)0*(\d+)$")
 
 DISCLAIMER = "※ 収集データから自動でまとめた参考情報です。原因の特定と対処は、機械の状態を確認したうえで行ってください。"
 
@@ -42,3 +45,15 @@ def fmt_duration(seconds: int) -> str:
         return f"{seconds} 秒"
     hours, minutes = divmod(seconds // 60, 60)
     return f"{hours} 時間 {minutes} 分" if hours else f"{minutes} 分"
+
+
+def normalize_code(code: str) -> tuple[str, str]:
+    """アラームコードを収集ツールの表記（種別 + 4 桁）にそろえる。"ps 10" → ("PS0010", "PS")。
+
+    形式が違えばそのまま大文字にして、種別は空にする。
+    """
+    text = code.strip().upper().replace(" ", "")
+    m = _CODE_RE.match(text)
+    if not m:
+        return text, ""
+    return f"{m.group(1)}{int(m.group(2)):04d}", m.group(1)

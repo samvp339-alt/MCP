@@ -20,6 +20,7 @@ from src.cnc.common import (
     fmt_duration,
     fmt_time,
     iso,
+    normalize_code,
     now_local,
     parse_ts,
 )
@@ -173,7 +174,12 @@ def _investigate_one(
     events: list[AlarmEvent] | None,
     collector: CncCollector,
     now: datetime,
+    counts: tuple[dict[str, int], dict[str, int]] | None = None,
 ) -> AlarmInvestigation:
+    """counts は (直近 7 日間, 直近 24 時間) のコードごとの発生回数（収集ツールが SQL で数えたもの）。
+
+    None なら events から数える（events は件数の上限で古いものが欠けることがある）。
+    """
     alarm = _with_guide(alarm)
     inv = AlarmInvestigation(alarm=alarm, active=active)
 
@@ -198,9 +204,14 @@ def _investigate_one(
         else:
             inv.previous_at = occurrences[0].occurred_at if occurrences else None
             unrecorded = int(active)
-        day_ago = now - timedelta(hours=24)
-        inv.count_7d = len(occurrences) + unrecorded
-        inv.count_24h = sum(1 for e in occurrences if parse_ts(e.occurred_at) >= day_ago) + unrecorded
+        if counts is not None:
+            count_7d, count_24h = counts[0].get(alarm.code, 0), counts[1].get(alarm.code, 0)
+        else:
+            day_ago = now - timedelta(hours=24)
+            count_7d = len(occurrences)
+            count_24h = sum(1 for e in occurrences if parse_ts(e.occurred_at) >= day_ago)
+        inv.count_7d = count_7d + unrecorded
+        inv.count_24h = count_24h + unrecorded
 
     if alarm.guide and alarm.guide.signals:
         inv.signals = _read_signals(collector, alarm.guide.signals)
@@ -239,7 +250,7 @@ def investigate_alarms(collector: CncCollector, code: str = "", now: datetime | 
     履歴や PMC が読めなくても、読めた範囲でまとめる（CNC 自体が読めなければ CncError）。
     """
     now = now or now_local()
-    code = code.strip().upper().replace(" ", "")
+    code = normalize_code(code)[0] if code.strip() else ""  # "PS10" も PS0010 として探す
     notes: list[str] = []
 
     current = collector.read_alarms()
@@ -253,6 +264,19 @@ def investigate_alarms(collector: CncCollector, code: str = "", now: datetime | 
     except CncError as e:
         events = None
         notes.append(f"履歴を読めないため、過去の発生状況は調べていません: {e}")
+    # 回数は収集ツールが SQL で数える（履歴 API の件数の上限で古い発生が欠けても少なく出ない）
+    counts: tuple[dict[str, int], dict[str, int]] | None = None
+    if events is not None:
+        try:
+            counts = (
+                {c.code: c.count for c in collector.read_alarm_counts(iso(since))},
+                {c.code: c.count for c in collector.read_alarm_counts(iso(now - timedelta(hours=24)))},
+            )
+        except CncError:
+            if len(events) >= HISTORY_LIMIT:
+                notes.append(
+                    f"アラームの記録が {HISTORY_LIMIT} 件を超えたため、発生回数は実際より少ないことがあります。"
+                )
     try:
         stats, _ = collector.read_spindle_history(iso(now - timedelta(minutes=SPINDLE_LOOKBACK_MIN)), None, 1)
     except CncError:
@@ -265,7 +289,7 @@ def investigate_alarms(collector: CncCollector, code: str = "", now: datetime | 
             targets = [(Alarm(**past[0].model_dump(exclude={"occurred_at", "cleared_at", "active", "guide"})), False)]
             notes.append(f"{code} は今は発生していません。直近 {INVESTIGATE_DAYS} 日間の最後の発生を調べました。")
 
-    investigations = [_investigate_one(a, active, events, collector, now) for a, active in targets]
+    investigations = [_investigate_one(a, active, events, collector, now, counts) for a, active in targets]
 
     if source == "fake":
         notes.insert(0, NOTE_FAKE)

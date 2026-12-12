@@ -10,25 +10,13 @@
 from __future__ import annotations
 
 import random
-import re
 
+from src.cnc.common import normalize_code
 from src.cnc.models import NOTE_NO_GUIDE, AlarmExplanation, AlarmGuide, ExplainResult, QuizQuestion
 from src.cnc.reference import get_reference
 
 NOTE_EXAMPLE = "解説に【記入例】が含まれています。内容が正しいか確認してから教材に使ってください。"
 DEFAULT_ESCALATE = "判断に迷ったら、作業を止めて先輩や保全担当に連絡してください。"
-
-_CODE_RE = re.compile(r"^([A-Z]+)0*(\d+)$")
-
-
-def normalize_code(code: str) -> tuple[str, str]:
-    """"ps 10" → ("PS0010", "PS")。形式が違えばそのまま大文字にして種別は空。"""
-    text = code.strip().upper().replace(" ", "")
-    m = _CODE_RE.match(text)
-    if not m:
-        return text, ""
-    return f"{m.group(1)}{int(m.group(2)):04d}", m.group(1)
-
 
 def _is_example(guide: AlarmGuide) -> bool:
     fields = [guide.title, guide.cause, guide.action, guide.caution, guide.escalate, *guide.steps]

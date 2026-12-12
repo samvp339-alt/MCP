@@ -193,3 +193,56 @@ async def test_cnc_error_has_next_step_hint(collector_service):
             await mcp.call_tool("cnc_read_alarms", {})
     finally:
         cnc.set_collector(None)
+
+
+# ---------------------------------------------------------------------------
+# 収集ツールが止まらないこと
+# ---------------------------------------------------------------------------
+
+
+def test_service_actions_survive_db_error(caplog):
+    """DB のロック・ディスク不足などで記録や削除に失敗しても、serve_forever() を抜けない。"""
+    import sqlite3
+
+    from cnc_collector.api import make_server
+    from cnc_collector.backends import FakeBackend
+
+    history = HistoryStore(":memory:")
+    server = make_server(FakeBackend(), "127.0.0.1", 0, history, record_interval=0.001, retention_days=1)
+    try:
+        def locked(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        history.record_spindles = locked
+        history.purge = locked
+        server.service_actions()  # 例外にならない
+        server._next_record = 0.0
+        server.service_actions()
+        # 同じエラーのトレースバックは 1 回だけ（record と purge で 1 回ずつ）
+        assert sum("に失敗しました" in r.getMessage() for r in caplog.records) == 2
+    finally:
+        server.server_close()
+        history.close()
+
+
+def test_idle_connection_does_not_block_collector(monkeypatch):
+    """要求を送ってこない接続があっても、タイムアウトで切って次の要求に応答する。"""
+    import socket
+    import threading
+
+    from cnc_collector.api import CollectorHandler, make_server
+    from cnc_collector.backends import FakeBackend
+
+    assert CollectorHandler.timeout is not None and 0 < CollectorHandler.timeout <= 10  # 既定でタイムアウトがある
+    monkeypatch.setattr(CollectorHandler, "timeout", 0.5)  # テストを速くするため短くする
+    server = make_server(FakeBackend(), "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    idle = socket.create_connection(("127.0.0.1", server.server_port))  # 何も送らない
+    try:
+        status, body = get(f"http://127.0.0.1:{server.server_port}/health")
+        assert status == 200
+        assert body["status"] == "ok"
+    finally:
+        idle.close()
+        server.shutdown()
+        server.server_close()
