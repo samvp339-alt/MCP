@@ -12,7 +12,7 @@ from src.cnc.collector import CncError
 from src.cnc.models import ExplainResult, QuizResult
 from src.cnc.reference import get_reference
 from src.cnc.training import explain_alarm, make_quiz
-from src.tools.runtime import ToolSpec, base_notes, collector_lock, get_collector, since_iso
+from src.tools.runtime import ToolSpec, base_notes, get_collector, since_iso
 
 
 def cnc_explain_alarm(
@@ -51,14 +51,13 @@ def cnc_training_quiz(
     since = since_iso(timedelta(days=days))
     notes: list[str] = []
     source = None
-    with collector_lock:
-        try:
-            collector = get_collector()
-            counts = collector.read_alarm_counts(since)
-            source = collector.source
-        except CncError as e:
-            counts = []
-            notes.append(f"履歴を読めないため、よく出るアラームを優先せずに出題しました: {e}")
+    try:
+        collector = get_collector()
+        counts = collector.read_alarm_counts(since)
+        source = collector.source
+    except CncError as e:
+        counts = []
+        notes.append(f"履歴を読めないため、よく出るアラームを優先せずに出題しました: {e}")
     frequent = [c.code for c in counts]  # 収集ツールが回数の多い順に返す
     questions, quiz_notes = make_quiz(get_reference().alarm_guides(), frequent, count, seed)
     notes = base_notes(source) + notes

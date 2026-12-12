@@ -113,6 +113,8 @@ class FakeBackend:
 # 接続に失敗したあと、次に接続を試すまでの待ち時間 [秒]（失敗が続くたびに 2 倍、上限あり）
 RECONNECT_BACKOFF_MIN = 5.0
 RECONNECT_BACKOFF_MAX = 30.0
+# 通信エラーがこの秒数より早く返ってきたときだけ、その場で再接続して再試行する
+RETRY_FAST_FAIL_SEC = 1.0
 
 
 class FocasBackend:
@@ -175,16 +177,27 @@ class FocasBackend:
             logger.info("disconnected from CNC")
 
     def _call(self, fn):
-        """fn(handle) を実行する。使用中のハンドルで通信エラーなら、再接続して 1 回だけ再試行する。"""
+        """fn(handle) を実行する。使用中のハンドルで通信エラーなら、再接続して 1 回だけ再試行する。
+
+        再試行するのは、エラーがすぐに返ってきたとき（切れたハンドルを使った など）だけ。
+        タイムアウトまで待ってから失敗したときに再接続まですると、1 回の要求に CNC_TIMEOUT の
+        2 倍以上かかり、MCP サーバ側（COLLECTOR_TIMEOUT）が先にタイムアウトしてしまうため。
+        その場合はハンドルだけ捨てて BackendError を返し、次の要求で接続し直す。
+        """
         for attempt in (1, 2):
             handle = self._connect()  # 接続の失敗は BackendError（再試行しない）
+            started = self._clock()
             try:
                 return fn(handle)
             except FocasError as e:
-                if e.code in RECONNECT_CODES and attempt == 1:
-                    logger.warning("%s; reconnecting", e)
+                if e.code in RECONNECT_CODES:
                     self._handle = None  # 無効なハンドルなので解放はしない
-                    continue
+                    fast = self._clock() - started < RETRY_FAST_FAIL_SEC
+                    if attempt == 1 and fast:
+                        logger.warning("%s; reconnecting", e)
+                        continue
+                    if attempt == 1:
+                        logger.warning("%s; 次の要求で再接続します", e)
                 raise BackendError(str(e), e.name) from e
         raise AssertionError("unreachable")
 

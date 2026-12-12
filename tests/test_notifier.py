@@ -251,3 +251,153 @@ def test_webhook_teams(webhook_server):
 def test_webhook_format_validation():
     with pytest.raises(ValueError):
         WebhookSink("http://example.invalid", "discord")
+
+
+# ---------------------------------------------------------------------------
+# 送信の失敗（再送・保存）
+# ---------------------------------------------------------------------------
+
+
+class FlakySink:
+    """fail 回だけ失敗してから送れる送り先。"""
+
+    def __init__(self, fail):
+        self.fail = fail
+        self.sent = []
+
+    def send(self, kind, title, body, at):
+        if self.fail > 0:
+            self.fail -= 1
+            raise OSError("Webhook に届きません")
+        self.sent.append((kind, title, body))
+
+    def __str__(self):
+        return "webhook:test"
+
+
+def test_failed_send_is_retried(fake):
+    from src.notifier import SEND_RETRY_INTERVAL
+
+    sink = FlakySink(fail=2)
+    clock = Clock(T0)
+    notifier = Notifier(fake, [sink], clock=clock)
+    notifier.tick()
+    fake.alarms = [PS0010]
+    notifier.tick()  # 1 回目は失敗
+    assert sink.sent == [] and len(notifier.pending) == 1
+
+    clock.advance(seconds=SEND_RETRY_INTERVAL - 1)
+    notifier.tick()  # まだ再送の時刻ではない
+    assert sink.fail == 1
+    clock.advance(seconds=1)
+    notifier.tick()  # 2 回目も失敗。次は間隔を伸ばす
+    assert sink.sent == [] and notifier.pending[0].attempts == 2
+    clock.advance(seconds=SEND_RETRY_INTERVAL * 2)
+    notifier.tick()  # 3 回目で送れる
+    assert len(sink.sent) == 1
+    assert sink.sent[0][0] == "alarm_PS0010"
+    assert notifier.pending == []
+
+
+def test_give_up_saves_to_failed_dir(fake, tmp_path, caplog):
+    from src.notifier import SEND_MAX_ATTEMPTS, SEND_RETRY_INTERVAL
+
+    sink = FlakySink(fail=100)
+    clock = Clock(T0)
+    notifier = Notifier(fake, [sink], clock=clock, failed_dir=tmp_path / "failed")
+    notifier.tick()
+    fake.alarms = [PS0010]
+    notifier.tick()
+    for _ in range(SEND_MAX_ATTEMPTS):
+        clock.advance(seconds=SEND_RETRY_INTERVAL * SEND_MAX_ATTEMPTS)
+        notifier.tick()
+    assert notifier.pending == []
+    files = list((tmp_path / "failed").iterdir())
+    assert len(files) == 1
+    text = files[0].read_text(encoding="utf-8")
+    assert "送信できなかった通知です" in text and "PS0010" in text
+    assert any(r.levelname == "ERROR" and "あきらめました" in r.getMessage() for r in caplog.records)
+
+
+def test_flush_pending_saves_unsent(fake, tmp_path):
+    notifier = Notifier(fake, [FlakySink(fail=100)], clock=Clock(T0), failed_dir=tmp_path / "failed")
+    notifier.send("report", "日報", "# 日報", T0)
+    assert notifier.flush_pending() is False
+    assert len(list((tmp_path / "failed").iterdir())) == 1
+    assert notifier.pending == []
+
+
+# ---------------------------------------------------------------------------
+# 再通知を抑える時間は (コード, 軸) ごと
+# ---------------------------------------------------------------------------
+
+
+def test_cooldown_is_per_axis(fake):
+    sv_axis2 = SV0401.model_copy(update={"axis": "2"})
+    notifier, sink, clock = make(fake, cooldown=300)
+    notifier.tick()
+    fake.alarms = [SV0401]
+    notifier.tick()
+    fake.alarms = []
+    notifier.tick()
+    fake.alarms = [sv_axis2]  # 同じコードで別の軸。5 分以内でも通知する
+    clock.advance(seconds=30)
+    notifier.tick()
+    assert len(sink.sent) == 2
+    assert "軸 2" in sink.sent[1][2]
+
+    fake.alarms = []
+    notifier.tick()
+    fake.alarms = [SV0401]  # 同じ軸の出たり消えたりは抑える
+    clock.advance(seconds=30)
+    notifier.tick()
+    assert len(sink.sent) == 2
+
+
+# ---------------------------------------------------------------------------
+# 定時を逃したときの日報
+# ---------------------------------------------------------------------------
+
+
+def test_missed_report_is_sent_after_restart(fake, tmp_path):
+    from src.notifier import previous_report_at
+
+    state = tmp_path / "state.json"
+    times = [time(8), time(20)]
+    clock = Clock(T0.replace(hour=19))  # 12/12 19:00 に初めて起動
+    sink = ListSink()
+    Notifier(fake, [sink], report_times=times, clock=clock, state_path=state)
+    assert json.loads(state.read_text(encoding="utf-8"))["last_report_at"] == "2026-12-12T19:00:00+09:00"
+
+    # 停止していて、12/12 20:00 と 12/13 08:00 を逃し、12/13 09:00 に起動
+    clock.now = (T0 + timedelta(days=1)).replace(hour=9)
+    assert previous_report_at(times, clock.now) == clock.now.replace(hour=8)
+    notifier = Notifier(fake, [sink], report_times=times, clock=clock, state_path=state)
+    notifier.tick()
+    assert len(sink.sent) == 1
+    _, title, _ = sink.sent[0]
+    assert "12/12 19:00 〜 12/13 09:00" in title  # 前回からの分をまとめる
+    saved = json.loads(state.read_text(encoding="utf-8"))["last_report_at"]
+    assert saved == "2026-12-13T09:00:00+09:00"
+
+    notifier.tick()
+    assert len(sink.sent) == 1  # 次は 20:00
+
+
+def test_no_catch_up_without_missed_report(fake, tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_report_at": T0.replace(hour=8).isoformat()}), encoding="utf-8")
+    clock = Clock(T0.replace(hour=9))
+    sink = ListSink()
+    notifier = Notifier(fake, [sink], report_times=[time(8), time(20)], clock=clock, state_path=state)
+    notifier.tick()
+    assert sink.sent == []
+
+
+def test_previous_report_at():
+    from src.notifier import previous_report_at
+
+    times = [time(8), time(20)]
+    assert previous_report_at(times, T0) == (T0 - timedelta(days=1)).replace(hour=20)
+    assert previous_report_at(times, T0.replace(hour=8)) == T0.replace(hour=8)
+    assert previous_report_at([], T0) is None

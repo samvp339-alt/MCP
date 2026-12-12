@@ -18,7 +18,7 @@ FANUC CNC（CNC GUIDE / 実機）のアラーム・主軸回転数・PMC を読�
 │   ├── http_auth.py     # streamable-http で動かすときの Bearer トークン認証
 │   ├── tools/
 │   │   ├── __init__.py  # register_tools()（ALL_TOOLS を、表示名・読み取り専用の注釈を付けて登録）
-│   │   ├── runtime.py   # 収集処理の呼び出し・排他制御・エラー変換（ツールではない）
+│   │   ├── runtime.py   # 収集処理の呼び出し・エラー変換（ツールではない）
 │   │   ├── cnc.py       # 現在の値・履歴・PMC 信号名の参照（cnc_read_* / cnc_find_pmc_signal）
 │   │   ├── summary.py   # 自動調査・引き継ぎ/日報・傾向（cnc_investigate_alarms / cnc_shift_report / cnc_detect_trends）
 │   │   └── education.py # 新人の教育（cnc_explain_alarm / cnc_training_quiz）

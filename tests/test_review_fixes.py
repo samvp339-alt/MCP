@@ -288,3 +288,25 @@ def test_lost_handle_reconnects_once(backend):
     lib.fail_handle_once = True  # 使用中のハンドルで通信エラー
     assert b.read_pmc("R", 0, "byte", 1) == [7]
     assert lib.connects == 2
+
+
+def test_slow_communication_error_is_not_retried(backend):
+    """タイムアウトまで待ってからの通信エラーでは、その場で再接続しない（CNC_TIMEOUT の 2 倍かからない）。"""
+    b, lib, clock = backend
+    lib.up = True
+    assert b.read_pmc("R", 0, "byte", 1) == [7]
+
+    def slow_fail(*args):
+        clock["t"] += 10  # CNC_TIMEOUT 待ってから失敗
+        raise FocasError("pmc_rdpmcrng", EW_SOCKET)
+
+    lib.read_pmc_range = slow_fail
+    with pytest.raises(BackendError) as e:
+        b.read_pmc("R", 0, "byte", 1)
+    assert e.value.code == "EW_SOCKET"
+    assert lib.connects == 1  # 再接続していない
+    assert b._handle is None  # 次の要求で接続し直す
+
+    del lib.read_pmc_range  # 元に戻す（クラスのメソッド）
+    assert b.read_pmc("R", 0, "byte", 1) == [7]
+    assert lib.connects == 2

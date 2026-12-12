@@ -62,3 +62,72 @@ async def test_collector_not_running():
             await mcp.call_tool("cnc_read_alarms", {})
     finally:
         cnc.set_collector(None)
+
+
+# ---------------------------------------------------------------------------
+# 応答の形式の違い・並行の呼び出し
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("body", [{"source": "focas"}, {"source": "focas", "alarms": [{"code": "PS0010"}]}, []])
+def test_unexpected_response_becomes_cnc_error(monkeypatch, body):
+    """収集ツールの版が違って応答の形が違っても、KeyError などではなく CncError（案内付き）にする。"""
+    from src.cnc.collector import CncError
+
+    collector = HttpCollector("http://127.0.0.1:1", timeout=1)
+    if isinstance(body, dict):
+        monkeypatch.setattr(collector, "_get", lambda path, params=None: body)
+    else:
+        import io
+        import json
+
+        monkeypatch.setattr(
+            "src.cnc.collector.urlopen", lambda *a, **k: io.BytesIO(json.dumps(body).encode())
+        )
+    with pytest.raises(CncError, match="形式が想定と違います"):
+        collector.read_alarms()
+
+
+def test_source_is_per_thread():
+    """ほかのスレッドの応答で、自分のスレッドの source が書き換わらない。"""
+    import threading
+
+    collector = HttpCollector("http://127.0.0.1:1", timeout=1)
+    collector._local.source = "focas"
+    seen = []
+    t = threading.Thread(target=lambda: seen.append(collector.source))
+    t.start()
+    t.join()
+    assert seen == ["http"]  # 別のスレッドではまだ何も受け取っていない
+    assert collector.source == "focas"
+
+
+async def test_tools_run_concurrently():
+    """1 つのツールが収集処理の応答を待っている間も、ほかのツールの呼び出しは待たされない（run_cnc で直列化しない）。"""
+    import asyncio
+    import threading
+    import time
+
+    from src.cnc.collector import FakeCollector
+
+    release = threading.Event()
+
+    class Slow(FakeCollector):
+        def read_spindle_speeds(self):
+            release.wait(5)
+            return super().read_spindle_speeds()
+
+    cnc.set_collector(Slow())
+    try:
+        slow = asyncio.create_task(mcp.call_tool("cnc_read_spindle_speed", {}))
+        await asyncio.sleep(0.2)  # 遅いほうが収集処理を呼び出し中になるまで待つ
+        started = time.monotonic()
+        result = await mcp.call_tool("cnc_read_alarms", {})
+        elapsed = time.monotonic() - started
+        release.set()
+        assert not result.is_error
+        assert elapsed < 1, f"ほかのツールの完了を待たされました（{elapsed:.1f} 秒）"
+        assert not (await slow).is_error
+    finally:
+        release.set()
+        cnc.set_collector(None)

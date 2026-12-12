@@ -47,6 +47,8 @@ class Settings:
     notify_webhook_url: str | None = os.getenv("NOTIFY_WEBHOOK_URL") or None
     notify_webhook_format: str = os.getenv("NOTIFY_WEBHOOK_FORMAT", "text").lower()  # text / teams
     notify_report_times: str = os.getenv("NOTIFY_REPORT_TIMES", "")  # 例: 08:00,20:00（空なら送らない）
+    # 引き継ぎ・日報を最後に送った時刻（定時を逃したことの検出に使う。空なら記録しない）
+    notify_state_path: str = os.getenv("NOTIFY_STATE_PATH", str(PROJECT_ROOT / "data" / "notifier_state.json"))
 
 
 settings = Settings()

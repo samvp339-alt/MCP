@@ -4,7 +4,7 @@ LLM は使わず、収集ツールのデータ（今の値・履歴）と参照�
 そのため、工場の外にデータを出さなくても動く（通知プロセス src/notifier.py が使う）。
 MCP ツール（cnc_investigate_alarms / cnc_shift_report）からも同じ処理を呼ぶ。
 
-収集処理（CncCollector）を直接受け取る。排他制御は呼び出し側で行う。
+収集処理（CncCollector）を直接受け取る。
 findings / highlights には、データから言えること（回数・時間・状態）だけを書き、原因の推測は書かない。
 """
 

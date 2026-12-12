@@ -7,10 +7,13 @@ MCP ツールはこの CncCollector プロトコルだけに依存する。
 - FakeCollector: 収集ツールなしで MCP 側だけを動作確認するためのダミー
 """
 
+import http.client
 import json
 import socket
+import threading
+from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -27,6 +30,9 @@ from src.cnc.models import (
 )
 
 
+T = TypeVar("T")
+
+
 class CncError(Exception):
     """CNC との通信・読み取りで起きた想定内のエラー。"""
 
@@ -34,9 +40,9 @@ class CncError(Exception):
 class CncCollector(Protocol):
     """収集処理が実装すべきインターフェース。
 
-    実装は同期（ブロッキング）でよい。呼び出し側で排他制御とスレッド実行を行う。
+    実装は同期（ブロッキング）でよい。複数のスレッドから同時に呼ばれてもよいようにする。
     失敗時は CncError を送出する。
-    source は直近に読み取ったデータの取得元（fake / focas など）。
+    source は、そのスレッドで直近に読み取ったデータの取得元（fake / focas など）。
     """
 
     source: str
@@ -90,13 +96,22 @@ ERROR_HINTS = {
 
 
 class HttpCollector:
-    """CNC データ収集ツール（cnc_collector）のローカル HTTP API を呼ぶ。"""
+    """CNC データ収集ツール（cnc_collector）のローカル HTTP API を呼ぶ。
+
+    複数のスレッドから同時に呼んでよい（MCP のツールはワーカースレッドで並行に動く）。
+    source（取得元）はスレッドごとに持つので、ほかのスレッドの応答で書き換わらない。
+    """
 
     def __init__(self, base_url: str, timeout: float, token: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
-        self.source = "http"  # 応答を受け取ると収集ツール側の値（focas / fake）で上書きされる
+        self._local = threading.local()
+
+    @property
+    def source(self) -> str:
+        """このスレッドで直近に受け取った応答の取得元（focas / fake）。まだなければ http。"""
+        return getattr(self._local, "source", "http")
 
     def _timeout_message(self) -> str:
         return (
@@ -124,9 +139,24 @@ class HttpCollector:
             raise CncError(self._timeout_message()) from e
         except json.JSONDecodeError as e:
             raise CncError("CNC データ収集ツールの応答が JSON ではありません") from e
+        except (OSError, http.client.HTTPException) as e:  # 応答の途中で切断された など
+            raise CncError(f"CNC データ収集ツールとの通信が途中で切れました（{self.base_url}）: {e}") from e
 
-        self.source = str(body.get("source", "unknown"))
+        if not isinstance(body, dict):
+            raise CncError("CNC データ収集ツールの応答の形式が想定と違います。" + ERROR_HINTS["NOT_FOUND"])
+        self._local.source = str(body.get("source", "unknown"))
         return body
+
+    @staticmethod
+    def _parse(path: str, convert: Callable[[], T]) -> T:
+        """応答を変換する。項目が足りない・型が違う（収集ツールの版が違う）ときは CncError。"""
+        try:
+            return convert()
+        except (KeyError, TypeError, ValueError) as e:  # pydantic の ValidationError は ValueError
+            raise CncError(
+                f"CNC データ収集ツールの応答（{path}）の形式が想定と違います（{type(e).__name__}: {e}）。"
+                + ERROR_HINTS["NOT_FOUND"]
+            ) from e
 
     @staticmethod
     def _error_message(e: HTTPError) -> str:
@@ -140,30 +170,35 @@ class HttpCollector:
 
     def read_alarms(self) -> list[Alarm]:
         body = self._get("/alarms")
-        return [Alarm(**a) for a in body["alarms"]]
+        return self._parse("/alarms", lambda: [Alarm(**a) for a in body["alarms"]])
 
     def read_spindle_speeds(self) -> list[tuple[str, int]]:
         body = self._get("/spindles")
-        return [(s["name"], int(s["actual_rpm"])) for s in body["spindles"]]
+        return self._parse("/spindles", lambda: [(str(s["name"]), int(s["actual_rpm"])) for s in body["spindles"]])
 
     def read_pmc(self, start: PmcAddress, data_type: PmcDataType, count: int) -> list[int]:
         params = {"type": start.type, "start": start.number, "data_type": data_type.value, "count": count}
         body = self._get("/pmc", params)
-        return [int(v) for v in body["values"]]
+        return self._parse("/pmc", lambda: [int(v) for v in body["values"]])
 
     def read_alarm_history(self, since: str, limit: int) -> list[AlarmEvent]:
         body = self._get("/history/alarms", {"since": since, "limit": limit})
-        return [AlarmEvent(**e, active=e.get("cleared_at") is None) for e in body["events"]]
+        return self._parse(
+            "/history/alarms", lambda: [AlarmEvent(**e, active=e.get("cleared_at") is None) for e in body["events"]]
+        )
 
     def read_alarm_counts(self, since: str, until: str | None = None) -> list[AlarmCount]:
         body = self._get("/history/alarm_counts", {"since": since, "until": until})
-        return [AlarmCount(**c) for c in body["counts"]]
+        return self._parse("/history/alarm_counts", lambda: [AlarmCount(**c) for c in body["counts"]])
 
     def read_spindle_history(
         self, since: str, spindle: str | None, limit: int, until: str | None = None
     ) -> tuple[list[SpindleStats], list[SpindleSample]]:
         body = self._get("/history/spindles", {"since": since, "until": until, "name": spindle, "limit": limit})
-        return [SpindleStats(**s) for s in body["stats"]], [SpindleSample(**s) for s in body["samples"]]
+        return self._parse(
+            "/history/spindles",
+            lambda: ([SpindleStats(**s) for s in body["stats"]], [SpindleSample(**s) for s in body["samples"]]),
+        )
 
 
 # ---------------------------------------------------------------------------

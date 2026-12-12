@@ -135,7 +135,7 @@ streamable-http: src/http_auth.py の Bearer トークン認証で包み、uvico
                                                          最近よく出たアラームを優先。履歴なしでも作れる
 
   runtime.py（ツールではない）
-    排他制御: threading.Lock で収集処理の呼び出しを直列化（run_cnc）
+    並行実行: 収集処理の呼び出しは直列化しない（HttpCollector はスレッドごとに source を持つ。FOCAS は収集ツール側だけで使う）
     エラー  : CncError / 入力エラーは ToolError (isError=true) で返す。
               収集ツールのエラーコード（EW_SOCKET / UNAUTHORIZED / NOT_FOUND など）に応じて「次にすること」を付ける
 

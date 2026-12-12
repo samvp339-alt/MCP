@@ -9,6 +9,10 @@ CNC データ収集ツール（cnc_collector）を一定間隔で確認し、
   （「通知が来ない＝異常なし」と誤解されないようにするため）
 
 送り先はファイル（NOTIFY_DIR に Markdown で保存）と Webhook（Teams / Slack など）。
+送信に失敗したら、次の確認のときに再送する（最大 SEND_MAX_ATTEMPTS 回）。それでも送れなければ
+NOTIFY_DIR/failed に保存し、ログに ERROR を出す（通知が黙って消えないようにする）。
+引き継ぎ・日報を最後に送った時刻は状態ファイル（NOTIFY_STATE_PATH）に残す。通知プロセスが
+止まっていて定時を逃したときは、起動後に、前回送ってからの分をまとめて送る。
 LLM は使わないので、工場の外にデータを出さずに使える（Webhook を設定しなければ外部へ送らない）。
 
 例:
@@ -24,6 +28,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from datetime import time as dtime
 from pathlib import Path
@@ -37,6 +42,11 @@ from src.cnc.collector import CncCollector, CncError, create_collector
 from src.utils.logger import get_logger
 
 logger = get_logger("notifier")
+
+SEND_MAX_ATTEMPTS = 5  # 送信を試す回数（初回を含む）。超えたら failed に保存する
+SEND_RETRY_INTERVAL = 60  # 再送の間隔 [秒]（失敗が続くたびに伸ばす: 60, 120, 180 …）
+SEND_MAX_PENDING = 100  # 再送待ちの上限（超えたら古いものから failed に保存する）
+MAX_CATCHUP_HOURS = 24 * 7  # 定時を逃したときにまとめて集計する最大の時間
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +168,19 @@ def next_report_at(times: list[dtime], now: datetime) -> datetime | None:
     return None
 
 
+def previous_report_at(times: list[dtime], now: datetime) -> datetime | None:
+    """now 以前で最も近い定時。"""
+    if not times:
+        return None
+    for days in (0, 1):
+        day = (now - timedelta(days=days)).date()
+        for t in reversed(times):
+            at = datetime.combine(day, t, tzinfo=now.tzinfo)
+            if at <= now:
+                return at
+    return None
+
+
 def report_hours(times: list[dtime], at: dtime) -> float:
     """定時 at の集計期間 = 前の定時からの時間（定時が 1 つなら 24 時間）。"""
     if len(times) <= 1:
@@ -174,8 +197,26 @@ def report_hours(times: list[dtime], at: dtime) -> float:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class PendingSend:
+    """送れなかった通知（再送待ち）。"""
+
+    sink: Sink
+    kind: str
+    title: str
+    body: str
+    at: datetime
+    attempts: int  # これまでに試した回数
+    next_try: datetime
+    error: str
+
+
 class Notifier:
-    """tick() を一定間隔で呼ぶと、新しいアラームと定時を確認して送る。"""
+    """tick() を一定間隔で呼ぶと、新しいアラームと定時を確認して送る。
+
+    failed_dir: 再送しても送れなかった通知を保存するフォルダ（None なら保存せずログだけ）
+    state_path: 引き継ぎ・日報を最後に送った時刻を残すファイル（None なら残さず、逃した定時も送らない）
+    """
 
     def __init__(
         self,
@@ -186,6 +227,8 @@ class Notifier:
         notify_existing: bool = False,
         clock: Callable[[], datetime] = now_local,
         down_after: float = 300,
+        failed_dir: str | Path | None = None,
+        state_path: str | Path | None = None,
     ) -> None:
         self.collector = collector
         self.sinks = sinks
@@ -194,22 +237,120 @@ class Notifier:
         self.notify_existing = notify_existing
         self.clock = clock
         self._known: set[tuple[str, str]] | None = None  # 前回確認したときに発生していたアラーム
-        self._last_sent: dict[str, datetime] = {}  # コード → 最後に通知した日時
-        self._next_report = next_report_at(self.report_times, clock())
+        self._last_sent: dict[tuple[str, str], datetime] = {}  # (コード, 軸) → 最後に通知した日時
         self._failing: str | None = None  # 収集ツールを読めない間のエラー（ログを 1 回だけ出す）
         self._unexpected: dict[str, str] = {}  # 確認ごとの想定外のエラー（ログを 1 回だけ出す）
         self.down_after = down_after
         self._down_since: datetime | None = None  # 読めなくなった時刻
         self._down_notified = False  # 監視停止を通知したか
+        self.failed_dir = Path(failed_dir) if failed_dir else None
+        self.pending: list[PendingSend] = []  # 再送待ち
+        self.state_path = Path(state_path) if state_path else None
+
+        now = clock()
+        self._next_report = next_report_at(self.report_times, now)
+        self._last_report_at = self._load_last_report()
+        if self.state_path and self._last_report_at is None:
+            self._save_last_report(now)  # 初回の起動。ここから先に逃した定時を検出できるようにする
+        elif self._last_report_at is not None:
+            missed = previous_report_at(self.report_times, now)
+            if missed is not None and missed > self._last_report_at:
+                logger.warning(
+                    "%s の引き継ぎ・日報が送られていません（通知プロセスが止まっていた可能性があります）。"
+                    "前回（%s）からの分をまとめて送ります",
+                    missed.strftime("%m/%d %H:%M"), self._last_report_at.strftime("%m/%d %H:%M"),
+                )
+                self._next_report = missed
 
     # --- 送信 -----------------------------------------------------------------
 
     def send(self, kind: str, title: str, body: str, at: datetime) -> None:
+        """すべての送り先に送る。失敗した送り先は再送待ちにする（例外は出さない）。"""
+        now = self.clock()
         for sink in self.sinks:
             try:
                 sink.send(kind, title, body, at)
             except Exception as e:  # 送り先の失敗でプロセスは止めない
-                logger.warning("%s への送信に失敗しました: %s", sink, e)
+                logger.warning("%s への送信に失敗しました（%d 秒後に再送します）: %s", sink, SEND_RETRY_INTERVAL, e)
+                self._queue(PendingSend(
+                    sink, kind, title, body, at, attempts=1,
+                    next_try=now + timedelta(seconds=SEND_RETRY_INTERVAL), error=str(e),
+                ))
+
+    def _queue(self, item: PendingSend) -> None:
+        if len(self.pending) >= SEND_MAX_PENDING:
+            self._give_up(self.pending.pop(0), "再送待ちが多すぎるため")
+        self.pending.append(item)
+
+    def retry_pending(self, now: datetime | None = None) -> int:
+        """再送の時刻が来た通知を送り直す。送れた件数を返す。"""
+        now = now or self.clock()
+        sent = 0
+        for item in list(self.pending):
+            if now < item.next_try:
+                continue
+            try:
+                item.sink.send(item.kind, item.title, item.body, item.at)
+            except Exception as e:  # noqa: BLE001
+                item.attempts += 1
+                item.error = str(e)
+                if item.attempts >= SEND_MAX_ATTEMPTS:
+                    self.pending.remove(item)
+                    self._give_up(item, f"{item.attempts} 回試しても送れなかったため")
+                else:
+                    item.next_try = now + timedelta(seconds=SEND_RETRY_INTERVAL * item.attempts)
+                continue
+            self.pending.remove(item)
+            sent += 1
+            logger.info("%s に再送しました（%s、%d 回目）: %s", item.sink, item.kind, item.attempts + 1, item.title)
+        return sent
+
+    def flush_pending(self) -> bool:
+        """終了の前に、再送待ちをもう 1 回だけ送り、送れなければ failed に保存する。すべて送れたら True。"""
+        for item in self.pending:
+            item.next_try = self.clock()
+        self.retry_pending()
+        ok = not self.pending
+        for item in self.pending:
+            self._give_up(item, "終了するため")
+        self.pending = []
+        return ok
+
+    def _give_up(self, item: PendingSend, reason: str) -> None:
+        """再送をあきらめる。通知が消えないよう failed に保存し、ERROR を出す。"""
+        saved = ""
+        if self.failed_dir is not None:
+            try:
+                note = f"> 送信できなかった通知です（送り先: {item.sink}、理由: {reason}、最後のエラー: {item.error}）\n\n"
+                FileSink(self.failed_dir).send(f"{item.kind}_{item.sink}", item.title, note + item.body, item.at)
+                saved = f"。{self.failed_dir} に保存しました"
+            except Exception:  # noqa: BLE001
+                logger.exception("送れなかった通知を保存できませんでした: %s", item.title)
+        logger.error("%s への送信をあきらめました（%s）: %s%s", item.sink, reason, item.title, saved)
+
+    # --- 状態ファイル（引き継ぎ・日報を最後に送った時刻） ---------------------
+
+    def _load_last_report(self) -> datetime | None:
+        if self.state_path is None:
+            return None
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            return datetime.fromisoformat(data["last_report_at"])
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            logger.warning("状態ファイルを読めません（作り直します）: %s: %s", self.state_path, e)
+            return None
+
+    def _save_last_report(self, at: datetime) -> None:
+        self._last_report_at = at
+        if self.state_path is None:
+            return
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            self.state_path.write_text(json.dumps({"last_report_at": iso(at)}), encoding="utf-8")
+        except OSError as e:
+            logger.warning("状態ファイルに書けません: %s: %s", self.state_path, e)
 
     def _cnc_failed(self, what: str, e: CncError) -> None:
         if str(e) != self._failing:
@@ -259,8 +400,9 @@ class Notifier:
         self._down_since = None
         self._down_notified = False
 
-    def _cooled_down(self, code: str, now: datetime) -> bool:
-        last = self._last_sent.get(code)
+    def _cooled_down(self, key: tuple[str, str], now: datetime) -> bool:
+        """(コード, 軸) ごとに判定する（同じコードでも別の軸のアラームは抑えない）。"""
+        last = self._last_sent.get(key)
         return last is None or now - last >= timedelta(seconds=self.cooldown)
 
     def check_alarms(self, now: datetime | None = None) -> bool:
@@ -282,7 +424,7 @@ class Notifier:
                 logger.info("起動時に発生中のアラーム（通知しません）: %s", ", ".join(sorted(c for c, _ in keys)))
         new = keys - self._known
         self._known = keys
-        new = {k for k in new if self._cooled_down(k[0], now)}
+        new = {k for k in new if self._cooled_down(k, now)}
         if not new:
             return False
 
@@ -310,8 +452,8 @@ class Notifier:
             title = "[ダミー] " + title
         body = render_investigation(result, title=title)
         self.send(f"alarm_{first.code}", title, body, now)
-        for code, _ in new:
-            self._last_sent[code] = now
+        for key in new:
+            self._last_sent[key] = now
         return True
 
     def _send_plain(self, alarms, new: set[tuple[str, str]], now: datetime) -> None:
@@ -327,8 +469,8 @@ class Notifier:
         lines += [f"- {a.code} {a.message}" + (f"（軸 {a.axis}）" if a.axis else "") for a in targets]
         lines += ["", "※ 自動調査に失敗したため、アラームだけを通知しています（通知プロセスのログを確認してください）。"]
         self.send(f"alarm_{first.code}", title, "\n".join(lines), now)
-        for code, _ in new:
-            self._last_sent[code] = now
+        for key in new:
+            self._last_sent[key] = now
 
     # --- 引き継ぎ・日報 -------------------------------------------------------
 
@@ -354,15 +496,21 @@ class Notifier:
         hours = report_hours(self.report_times, self._next_report.time())
         # 定時から遅れて送るときは、遅れた分も含める
         hours += (now - self._next_report).total_seconds() / 3600
+        # 通知プロセスが止まっていて定時を逃したときは、前回送ってからの分をまとめる（上限あり）
+        if self._last_report_at is not None:
+            since_last = (now - self._last_report_at).total_seconds() / 3600
+            hours = max(hours, min(since_last, MAX_CATCHUP_HOURS))
         if not self.send_report(hours, now):
             return False
+        self._save_last_report(now)
         self._next_report = next_report_at(self.report_times, now)
         return True
 
     def tick(self) -> None:
         """アラームと定時を確認する。想定外のエラーが出てもログに残して続ける（常駐を止めない）。"""
         now = self.clock()
-        for name, check in (("アラームの確認", self.check_alarms), ("引き継ぎ・日報", self.check_report)):
+        checks = (("再送", self.retry_pending), ("アラームの確認", self.check_alarms), ("引き継ぎ・日報", self.check_report))
+        for name, check in checks:
             try:
                 check(now)
             except Exception as e:  # noqa: BLE001 - 常駐プロセスはどんなエラーでも止めない
@@ -391,23 +539,32 @@ def main(argv: list[str] | None = None) -> None:
         logger.warning("送り先がありません（NOTIFY_DIR か NOTIFY_WEBHOOK_URL を設定してください）")
     collector = create_collector()
     report_times = parse_report_times(settings.notify_report_times)
-    notifier = Notifier(
-        collector, sinks, report_times, settings.notify_cooldown, args.notify_existing,
-        down_after=settings.notify_down_after,
-    )
+    failed_dir = Path(settings.notify_dir) / "failed" if settings.notify_dir else None
+    one_shot = args.report_now or args.investigate_now
 
-    if args.report_now:
-        raise SystemExit(0 if notifier.send_report(args.hours) else 1)
-    if args.investigate_now:
-        try:
-            result = investigate_alarms(collector)
-        except CncError as e:
-            logger.error("調査できません: %s", e)
-            raise SystemExit(1) from e
-        kind = f"alarm_{result.investigations[0].alarm.code}" if result.investigations else "alarm_none"
-        notifier.send(kind, result.report.splitlines()[0].removeprefix("# "), result.report, now_local())
-        return
+    def make_notifier(state_path: str | None) -> Notifier:
+        return Notifier(
+            collector, sinks, report_times, settings.notify_cooldown, args.notify_existing,
+            down_after=settings.notify_down_after, failed_dir=failed_dir, state_path=state_path,
+        )
 
+    if one_shot:
+        notifier = make_notifier(None)  # 1 回だけの実行は、常駐の定時の記録に影響させない
+        if args.report_now:
+            ok = notifier.send_report(args.hours)
+        else:
+            try:
+                result = investigate_alarms(collector)
+            except CncError as e:
+                logger.error("調査できません: %s", e)
+                raise SystemExit(1) from e
+            kind = f"alarm_{result.investigations[0].alarm.code}" if result.investigations else "alarm_none"
+            notifier.send(kind, result.report.splitlines()[0].removeprefix("# "), result.report, now_local())
+            ok = True
+        sent = notifier.flush_pending()  # 送れなかったものは failed に保存して終了する
+        raise SystemExit(0 if ok and sent else 1)
+
+    notifier = make_notifier(settings.notify_state_path or None)
     logger.info(
         "通知を開始します（確認間隔 %s 秒、送り先: %s、定時: %s）",
         settings.notify_poll_interval,
@@ -420,6 +577,9 @@ def main(argv: list[str] | None = None) -> None:
             time.sleep(settings.notify_poll_interval)
     except KeyboardInterrupt:
         logger.info("停止します")
+    finally:
+        if notifier.pending:
+            notifier.flush_pending()
 
 
 if __name__ == "__main__":

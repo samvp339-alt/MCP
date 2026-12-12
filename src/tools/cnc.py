@@ -5,7 +5,7 @@
 - 参照     : cnc_find_pmc_signal（data/pmc_signals.csv）
 
 まとめ（自動調査・日報・傾向）は summary.py、新人の教育は education.py、
-収集処理の呼び出しと排他制御は runtime.py にある。
+収集処理の呼び出しとエラー変換は runtime.py にある。
 
 すべて読み取り専用。CNC への書き込みを行うツールはここに置かない。
 結果には、アラーム解説（data/alarm_guide.csv）と PMC 信号名（data/pmc_signals.csv）を付け、
