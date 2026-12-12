@@ -288,6 +288,12 @@ def render_investigation(result: InvestigationResult, title: str | None = None) 
         lines.append(f"## {_alarm_label(a)}{'' if inv.active else '（解除済み）'}")
         if a.guide:
             lines += [f"- 内容: {a.guide.title}", f"- 主な原因: {a.guide.cause}", f"- 対処: {a.guide.action}"]
+            if a.guide.steps:
+                lines.append("- 確認手順: " + " → ".join(a.guide.steps))
+            if a.guide.caution:
+                lines.append(f"- **注意: {a.guide.caution}**")
+            if a.guide.escalate:
+                lines.append(f"- 連絡: {a.guide.escalate}")
         else:
             lines.append("- 解説: 未登録")
         lines += [f"- {f}" for f in inv.findings if not f.startswith("解説が未登録")]
@@ -402,6 +408,15 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
     else:
         highlights.append("期間中の主軸回転数の記録がありません（収集ツールが止まっていた可能性があります）。")
 
+    # 傾向（過去 7 日間との比較）。読めなくても日報は作る
+    from src.cnc.trends import detect_trends  # trends が analysis を使うため、ここで読み込む
+
+    try:
+        trends = detect_trends(collector, hours, now=now).findings
+    except CncError as e:
+        trends = []
+        notes.append(f"傾向を調べられませんでした: {e}")
+
     if source == "fake":
         notes.insert(0, NOTE_FAKE)
     if any(a.guide is None for a in current) or any(a.title is None for a in alarms):
@@ -417,6 +432,7 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
         alarms=alarms,
         spindles=spindles,
         highlights=highlights,
+        trends=trends,
         report="",
         notes=notes,
     )
@@ -438,6 +454,9 @@ def render_shift_report(r: ShiftReport) -> str:
             if a.guide:
                 lines.append(f"  - 対処: {a.guide.action}")
         lines.append("")
+
+    if r.trends:
+        lines += ["## 傾向（過去 7 日間と比べて）"] + [f"- {t}" for t in r.trends] + [""]
 
     if r.alarms:
         lines += ["## アラームの集計", "", "| コード | 内容 | 回数 | 発生時間 | 最後の発生 |", "|---|---|---|---|---|"]

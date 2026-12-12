@@ -66,7 +66,10 @@ async def test_fake_source_note_on_every_cnc_tool(fake):
 async def test_alarm_guide_attached(fake, reference_files):
     reference_files(alarms="code,title,cause,action\nPS0010,不正な G コード,原因A,対処A\n")
     data = await call("cnc_read_alarms")
-    assert data["alarms"][0]["guide"] == {"title": "不正な G コード", "cause": "原因A", "action": "対処A", "signals": []}
+    assert data["alarms"][0]["guide"] == {
+        "title": "不正な G コード", "cause": "原因A", "action": "対処A",
+        "signals": [], "steps": [], "caution": "", "escalate": "",
+    }
     assert data["alarms"][1]["guide"] is None
     assert any("推測で断定しない" in n for n in data["notes"])  # 解説のないアラームがある
 

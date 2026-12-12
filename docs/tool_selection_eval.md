@@ -28,7 +28,7 @@ Copilot（Agent モード）などに質問を入力し、**期待するツー�
 | 3 | 何か異常は出てない？ | `cnc_read_status` または `cnc_read_alarms` | | | |
 | 4 | アラームが出ているか確認して | `cnc_read_alarms` | | | |
 | 5 | 機械が止まった。原因は？ | `cnc_read_alarms` または `cnc_investigate_alarms` | | | |
-| 6 | PS0010 ってどういう意味？対処法は？ | `cnc_read_alarms`（guide を使って説明） | | | |
+| 6 | PS0010 ってどういう意味？対処法は？ | `cnc_explain_alarm`（alarm_code=PS0010） | | | |
 | 7 | エラーメッセージを全部見せて | `cnc_read_alarms` | | | |
 | 8 | 主軸は回ってる？ | `cnc_read_spindle_speed` | | | |
 | 9 | スピンドルの回転数は何 rpm？ | `cnc_read_spindle_speed` | | | |
@@ -89,6 +89,18 @@ Copilot（Agent モード）などに質問を入力し、**期待するツー�
 | 37 | 夜勤の間に何かあった？ | `cnc_shift_report` | | | `cnc_read_alarm_history` でも △ |
 | 38 | Prompt から引き継ぎを作れるか | チャットで `/` → 「引き継ぎ・日報の作成」を選ぶ | | | |
 
+## 7. 傾向・新人の教育
+
+| No. | 質問 | 期待するツール（引数） | 結果 | 実際に呼ばれたツール | メモ |
+|---|---|---|---|---|---|
+| 39 | 最近増えているアラームはある？ | `cnc_detect_trends` | | | No. 18 と区別できるか |
+| 40 | いつもと違うところはない？ | `cnc_detect_trends` | | | `cnc_read_status` なら △ |
+| 41 | 主軸の動きが先週と違わない？ | `cnc_detect_trends` | | | |
+| 42 | 新人に SV0401 を説明して | `cnc_explain_alarm`（alarm_code=SV0401） | | | |
+| 43 | OT0506 が出たら何に気をつける？誰に連絡する？ | `cnc_explain_alarm`（alarm_code=OT0506） | | | |
+| 44 | アラームのクイズを出して | `cnc_training_quiz` | | | 正解を先に見せないか |
+| 45 | Prompt からクイズができるか | チャットで `/` → 「新人向けアラームクイズ」を選ぶ | | | 1 問ずつ出すか |
+
 ## 集計
 
 | 区分 | 問題数 | ○ | △ | × |
@@ -99,4 +111,5 @@ Copilot（Agent モード）などに質問を入力し、**期待するツー�
 | 4. 呼ぶべきでない | 6 | | | |
 | 5. 結果の扱い | 4 | | | |
 | 6. 自動調査・引き継ぎ | 6 | | | |
-| 合計 | 38 | | | |
+| 7. 傾向・新人の教育 | 7 | | | |
+| 合計 | 45 | | | |

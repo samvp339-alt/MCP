@@ -20,12 +20,19 @@ def empty_reference(tmp_path):
 def reference_files(tmp_path):
     """CSV を書いて参照データに設定する。write(alarms_csv, signals_csv) で使う。"""
 
-    def write(alarms: str = "code,title,cause,action\n", signals: str = "address,bit,name,comment\n", encoding="utf-8"):
+    def write(
+        alarms: str = "code,title,cause,action\n",
+        signals: str = "address,bit,name,comment\n",
+        encoding="utf-8",
+        types: str = "type,name,description\n",
+    ):
         alarm_path = tmp_path / "alarm_guide.csv"
         signal_path = tmp_path / "pmc_signals.csv"
+        types_path = tmp_path / "alarm_types.csv"
         alarm_path.write_text(alarms, encoding=encoding)
         signal_path.write_text(signals, encoding=encoding)
-        set_reference(ReferenceData(alarm_path, signal_path))
+        types_path.write_text(types, encoding=encoding)
+        set_reference(ReferenceData(alarm_path, signal_path, types_path))
         return alarm_path, signal_path
 
     return write

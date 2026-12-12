@@ -108,7 +108,7 @@ def test_investigate_without_history(fake):
         def read_alarm_history(self, since, limit):
             raise CncError("HISTORY_DISABLED: 履歴の記録が無効です")
 
-        def read_spindle_history(self, since, spindle, limit):
+        def read_spindle_history(self, since, spindle, limit, until=None):
             raise CncError("HISTORY_DISABLED: 履歴の記録が無効です")
 
     collector = NoHistory()

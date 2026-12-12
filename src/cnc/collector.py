@@ -59,9 +59,9 @@ class CncCollector(Protocol):
         ...
 
     def read_spindle_history(
-        self, since: str, spindle: str | None, limit: int
+        self, since: str, spindle: str | None, limit: int, until: str | None = None
     ) -> tuple[list[SpindleStats], list[SpindleSample]]:
-        """since 以降の主軸回転数の統計と、最近の記録（古い順）を返す。"""
+        """since 以降（until があればその前まで）の主軸回転数の統計と、最近の記録（古い順）を返す。"""
         ...
 
 
@@ -147,9 +147,9 @@ class HttpCollector:
         return [AlarmEvent(**e, active=e.get("cleared_at") is None) for e in body["events"]]
 
     def read_spindle_history(
-        self, since: str, spindle: str | None, limit: int
+        self, since: str, spindle: str | None, limit: int, until: str | None = None
     ) -> tuple[list[SpindleStats], list[SpindleSample]]:
-        body = self._get("/history/spindles", {"since": since, "name": spindle, "limit": limit})
+        body = self._get("/history/spindles", {"since": since, "until": until, "name": spindle, "limit": limit})
         return [SpindleStats(**s) for s in body["stats"]], [SpindleSample(**s) for s in body["samples"]]
 
 
@@ -182,6 +182,7 @@ class FakeCollector:
                          first_at="2026-11-30T09:00:00+09:00", last_at="2026-11-30T09:00:20+09:00",
                          running_samples=2, avg_running_rpm=1200.0),
         ]
+        self.baseline_spindle_stats: list[SpindleStats] | None = None  # 傾向の比較の基準（テスト用）
         self.spindle_samples: list[SpindleSample] = [
             SpindleSample(recorded_at="2026-11-30T09:00:00+09:00", name="S1", actual_rpm=0),
             SpindleSample(recorded_at="2026-11-30T09:00:10+09:00", name="S1", actual_rpm=1200),
@@ -211,8 +212,11 @@ class FakeCollector:
         return [e.model_copy() for e in self.alarm_events][:limit]
 
     def read_spindle_history(
-        self, since: str, spindle: str | None, limit: int
+        self, since: str, spindle: str | None, limit: int, until: str | None = None
     ) -> tuple[list[SpindleStats], list[SpindleSample]]:
+        # 期間（since / until）は見ない。baseline_spindle_stats があれば until 指定時（比較の基準）に返す
+        if until is not None and self.baseline_spindle_stats is not None:
+            return [s for s in self.baseline_spindle_stats if spindle in (None, s.name)], []
         stats = [s for s in self.spindle_stats if spindle in (None, s.name)]
         samples = [s for s in self.spindle_samples if spindle in (None, s.name)][-limit:]
         return stats, samples

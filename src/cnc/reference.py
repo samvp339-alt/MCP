@@ -1,7 +1,12 @@
 """アラーム解説・PMC 信号名の参照データ（CSV）。
 
-- data/alarm_guide.csv : code,title,cause,action[,signals]
-                         signals は調査で確認する PMC 信号（X8.4 や信号名を ; 区切り。省略可）
+- data/alarm_guide.csv : code,title,cause,action[,signals,steps,caution,escalate]
+                         signals  : 調査で確認する PMC 信号（X8.4 や信号名を ; 区切り）
+                         steps    : 現場での確認手順（; 区切り。順番どおり）
+                         caution  : 安全上の注意・やってはいけないこと
+                         escalate : 自分で対応せず連絡する条件と連絡先
+                         （signals 以降の列は省略可）
+- data/alarm_types.csv : type,name,description（PS, SV などの種別の説明。新人向けの説明に使う）
 - data/pmc_signals.csv : address,bit,name,comment（bit は 0〜7。空ならアドレス全体の名前）
 
 CSV は Excel で編集されることを想定し、UTF-8（BOM あり/なし）と Shift_JIS（cp932）の
@@ -15,7 +20,7 @@ import threading
 from pathlib import Path
 
 from config.settings import settings
-from src.cnc.models import AlarmGuide, PmcAddress, PmcSignal
+from src.cnc.models import AlarmGuide, AlarmTypeInfo, PmcAddress, PmcSignal
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -73,6 +78,20 @@ class _CsvTable:
             return self._data
 
 
+def _split_list(text: str) -> list[str]:
+    """「a;b;c」→ ["a", "b", "c"]（全角の ； も区切りにする）。"""
+    return [x.strip() for x in text.replace("；", ";").split(";") if x.strip()]
+
+
+def _parse_types(rows: list[dict[str, str]]) -> dict[str, AlarmTypeInfo]:
+    types: dict[str, AlarmTypeInfo] = {}
+    for row in rows:
+        t = row.get("type", "").upper().strip()
+        if t and row.get("name"):
+            types[t] = AlarmTypeInfo(type=t, name=row["name"], description=row.get("description", ""))
+    return types
+
+
 def _parse_alarms(rows: list[dict[str, str]]) -> dict[str, AlarmGuide]:
     guides: dict[str, AlarmGuide] = {}
     for i, row in enumerate(rows, start=2):  # 1 行目は見出し
@@ -82,9 +101,14 @@ def _parse_alarms(rows: list[dict[str, str]]) -> dict[str, AlarmGuide]:
         if not row.get("title"):
             logger.warning("alarm_guide.csv %d 行目: title が空なので読み飛ばします", i)
             continue
-        signals = [x.strip() for x in row.get("signals", "").replace("、", ";").split(";") if x.strip()]
         guides[code] = AlarmGuide(
-            title=row["title"], cause=row.get("cause", ""), action=row.get("action", ""), signals=signals
+            title=row["title"],
+            cause=row.get("cause", ""),
+            action=row.get("action", ""),
+            signals=_split_list(row.get("signals", "").replace("、", ";")),
+            steps=_split_list(row.get("steps", "")),
+            caution=row.get("caution", ""),
+            escalate=row.get("escalate", ""),
         )
     return guides
 
@@ -111,12 +135,22 @@ def _parse_signals(rows: list[dict[str, str]]) -> list[PmcSignal]:
 class ReferenceData:
     """アラーム解説と PMC 信号名。"""
 
-    def __init__(self, alarm_guide_path: Path, pmc_signals_path: Path) -> None:
+    def __init__(self, alarm_guide_path: Path, pmc_signals_path: Path, alarm_types_path: Path | None = None) -> None:
         self._alarms = _CsvTable(alarm_guide_path, _parse_alarms)
         self._signals = _CsvTable(pmc_signals_path, _parse_signals)
+        self._types = _CsvTable(alarm_types_path, _parse_types) if alarm_types_path else None
 
     def alarm_guide(self, code: str) -> AlarmGuide | None:
         return self._alarms.get().get(code.upper())
+
+    def alarm_guides(self) -> dict[str, AlarmGuide]:
+        """登録されているすべてのアラーム解説（コード → 解説）。"""
+        return dict(self._alarms.get())
+
+    def alarm_type(self, alarm_type: str) -> AlarmTypeInfo | None:
+        if self._types is None:
+            return None
+        return self._types.get().get(alarm_type.upper())
 
     def signals_named(self, name: str) -> list[PmcSignal]:
         """信号名が完全に一致するもの（大文字小文字は区別しない）。"""
@@ -148,7 +182,9 @@ _reference: ReferenceData | None = None
 def get_reference() -> ReferenceData:
     global _reference
     if _reference is None:
-        _reference = ReferenceData(Path(settings.alarm_guide_path), Path(settings.pmc_signals_path))
+        _reference = ReferenceData(
+            Path(settings.alarm_guide_path), Path(settings.pmc_signals_path), Path(settings.alarm_types_path)
+        )
     return _reference
 
 

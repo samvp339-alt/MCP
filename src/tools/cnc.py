@@ -3,8 +3,11 @@
 - 現在の値 : cnc_read_status / cnc_read_alarms / cnc_read_spindle_speed / cnc_read_pmc
 - 履歴     : cnc_read_alarm_history / cnc_read_spindle_history（収集ツールの SQLite）
 - 参照     : cnc_find_pmc_signal（data/pmc_signals.csv）
-- まとめ   : cnc_investigate_alarms（アラームの自動調査）/ cnc_shift_report（引き継ぎ・日報）
-             処理は src/cnc/analysis.py（通知プロセス src/notifier.py と共通）
+- まとめ   : cnc_investigate_alarms（アラームの自動調査）/ cnc_shift_report（引き継ぎ・日報）/
+             cnc_detect_trends（繰り返しと傾向）
+             処理は src/cnc/analysis.py / trends.py（通知プロセス src/notifier.py と共通）
+- 教育     : cnc_explain_alarm（新人向けの説明）/ cnc_training_quiz（アラームのクイズ）
+             処理は src/cnc/training.py
 
 すべて読み取り専用。CNC への書き込みを行うツールはここに置かない。
 ツール関数は同期関数で、SDK がワーカースレッドで実行する。
@@ -26,6 +29,8 @@ from pydantic import Field
 from config.settings import settings
 from src.cnc.analysis import investigate_alarms, make_shift_report
 from src.cnc.collector import CncCollector, CncError, create_collector
+from src.cnc.training import explain_alarm, make_quiz
+from src.cnc.trends import detect_trends
 from src.cnc.models import (
     NOTE_FAKE,
     NOTE_NO_ALARM,
@@ -34,6 +39,7 @@ from src.cnc.models import (
     Alarm,
     AlarmHistoryResult,
     AlarmResult,
+    ExplainResult,
     InvestigationResult,
     PmcAddress,
     PmcDataType,
@@ -41,11 +47,13 @@ from src.cnc.models import (
     PmcSignal,
     PmcSignalSearchResult,
     PmcValue,
+    QuizResult,
     ShiftReport,
     Spindle,
     SpindleHistoryResult,
     SpindleResult,
     StatusResult,
+    TrendResult,
 )
 from src.cnc.reference import get_reference
 from src.utils.logger import get_logger
@@ -424,6 +432,88 @@ def cnc_shift_report(
     return result
 
 
+def cnc_detect_trends(
+    hours: Annotated[float, Field(gt=0, le=24 * 7, description="直近何時間を見るか。既定は 24 時間")] = 24,
+    baseline_days: Annotated[int, Field(ge=1, le=29, description="比べる基準期間（直近の期間の前の何日間か）。既定は 7 日")] = 7,
+) -> TrendResult:
+    """直近の期間を過去の基準期間と比べ、アラームの繰り返し・増加と、主軸のいつもと違う様子を見つける。
+
+    使う場面: 「最近増えているアラームは？」「いつもと違うところはない？」「同じアラームが繰り返していない？」
+    「主軸の動きがいつもと違わない？」「予兆はある？」など、傾向や変化を聞かれたとき。
+
+    返す内容: alarms（増加 / 新規 / 繰り返し / 減少 と、直近の回数・基準期間の平均回数）、
+    spindles（回転中の割合・回転中の平均回転数・最大回転数の比較と、いつもと違う点）、
+    findings（見つかった傾向の文）、report（報告文）。
+
+    使わない場面: 個々のアラームの履歴一覧（cnc_read_alarm_history）、期間の振り返り（cnc_shift_report）。
+    注意: 判定は気づくきっかけで、故障の予兆と断定するものではない。収集ツールの履歴（--db）が必要。
+    """
+    result, _ = _run("cnc_detect_trends", lambda c: detect_trends(c, hours, baseline_days))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 新人の教育
+# ---------------------------------------------------------------------------
+
+
+def cnc_explain_alarm(
+    alarm_code: Annotated[str, Field(min_length=1, description="説明するアラームコード（例: PS0010）")],
+) -> ExplainResult:
+    """アラームを新人向けにわかりやすく説明する（CNC にはアクセスしない）。
+
+    使う場面: 「PS0010 ってどういう意味？」「新人に SV0401 を説明して」「このアラームが出たら何に気をつける？」
+    「誰に連絡すればいい？」など、アラームの意味・確認手順・注意を知りたいとき。今出ていなくてもよい。
+
+    返す内容: 種別（PS, SV など）の説明、内容、主な原因、現場での確認手順、対処、安全上の注意、
+    自分で対応せず連絡する条件、text（新人向けの説明文。Markdown）。
+
+    使わない場面: 今出ているアラームの一覧（cnc_read_alarms）、発生状況まで調べたいとき（cnc_investigate_alarms）。
+    注意: 内容は alarm_guide.csv / alarm_types.csv に登録された範囲だけ。登録がなければ推測で補わない。
+    """
+    return explain_alarm(alarm_code)
+
+
+def cnc_training_quiz(
+    count: Annotated[int, Field(ge=1, le=20, description="問題数")] = 5,
+    days: Annotated[int, Field(ge=1, le=30, description="よく出たアラームを調べる期間 [日]")] = 30,
+    seed: Annotated[int | None, Field(description="同じ問題を作り直すときの乱数の種。省略すると毎回変わる")] = None,
+) -> QuizResult:
+    """新人の学習用に、アラームの原因・対処を問う選択式のクイズを作る。
+
+    使う場面: 「アラームのクイズを出して」「新人の勉強用に問題を作って」「よく出るアラームを覚えたい」など。
+
+    返す内容: questions（問題文・選択肢・正解の番号 answer・解説）。この機械で最近よく出たアラームを優先して出題する。
+    出し方: 1 問ずつ問題文と選択肢だけを見せ、ユーザーが答えてから answer と explanation で正誤と解説を伝える。
+    answer を先に見せない。
+
+    使わない場面: アラームの説明だけでよいとき（cnc_explain_alarm）。
+    注意: 問題は alarm_guide.csv に登録された内容から作る。収集ツールが止まっていても、履歴なしで作れる。
+    """
+    since = _since(timedelta(days=days))
+    notes: list[str] = []
+    frequent: list[str] = []
+    source = None
+    with _lock:
+        try:
+            collector = get_collector()
+            events = collector.read_alarm_history(since, 1000)
+            source = collector.source
+        except CncError as e:
+            events = []
+            notes.append(f"履歴を読めないため、よく出るアラームを優先せずに出題しました: {e}")
+    counts: dict[str, int] = {}
+    for e in events:
+        counts[e.code] = counts.get(e.code, 0) + 1
+    frequent = sorted(counts, key=lambda c: (-counts[c], c))
+    questions, quiz_notes = make_quiz(get_reference().alarm_guides(), frequent, count, seed)
+    if source == "fake":
+        notes.insert(0, NOTE_FAKE)
+    return QuizResult(
+        source=source, count=len(questions), frequent_codes=frequent, questions=questions, notes=notes + quiz_notes
+    )
+
+
 # ---------------------------------------------------------------------------
 # 登録情報
 # ---------------------------------------------------------------------------
@@ -448,4 +538,7 @@ CNC_TOOLS = [
     ToolSpec(cnc_read_spindle_history, "CNC 主軸回転数履歴"),
     ToolSpec(cnc_investigate_alarms, "CNC アラーム自動調査"),
     ToolSpec(cnc_shift_report, "CNC 引き継ぎ・日報"),
+    ToolSpec(cnc_detect_trends, "CNC 繰り返し・傾向の検出"),
+    ToolSpec(cnc_explain_alarm, "アラームの新人向け説明", open_world=False),
+    ToolSpec(cnc_training_quiz, "アラームのクイズ"),
 ]

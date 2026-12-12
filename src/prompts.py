@@ -85,11 +85,46 @@ PMC 信号「{signal}」の今の状態を調べてください。
 {ANSWER_RULES}"""
 
 
+def check_trends(
+    hours: Annotated[str, Field(description="直近何時間を見るか（例: 24）")] = "24",
+) -> str:
+    """アラームの繰り返し・増加と、主軸のいつもと違う様子を確認する。"""
+    return f"""直近 {hours} 時間に、いつもと違う傾向がないか確認してください。
+
+手順:
+1. cnc_detect_trends（hours={hours}）を呼ぶ。
+2. findings を、増えているアラーム → 新しく出始めたアラーム → 繰り返しているアラーム → 主軸の変化 の順に伝える。
+3. 増えている・新しく出始めたアラームがあれば、cnc_explain_alarm でそのアラームの確認手順と注意を添える。
+4. 傾向は気づくきっかけであり、故障の予兆と断定しない。
+
+{ANSWER_RULES}"""
+
+
+def training_quiz(
+    count: Annotated[str, Field(description="問題数（例: 5）")] = "5",
+) -> str:
+    """新人向けに、アラームのクイズを 1 問ずつ出す。"""
+    return f"""新人の学習用に、アラームのクイズを {count} 問出してください。
+
+手順:
+1. cnc_training_quiz（count={count}）を呼ぶ。
+2. 1 問ずつ、問題文と番号付きの選択肢だけを見せて回答を待つ。answer（正解）は先に見せない。
+3. 回答を聞いたら正誤を伝え、explanation で解説する。安全上の注意があるアラームは cnc_explain_alarm で補足する。
+4. 全問終わったら正解数と、間違えたアラームの復習ポイントをまとめる。
+
+回答のルール:
+- 問題と解説は結果に書かれた内容だけを使い、書かれていないことを足さない。
+- notes に【記入例】の注意があれば、最初に伝える。
+"""
+
+
 PROMPTS = [
     (check_machine_status, "機械の状態確認"),
     (investigate_alarms, "アラームの原因調査"),
     (check_pmc_signal, "PMC 信号の状態確認"),
     (make_shift_report, "引き継ぎ・日報の作成"),
+    (check_trends, "傾向の確認"),
+    (training_quiz, "新人向けアラームクイズ"),
 ]
 
 

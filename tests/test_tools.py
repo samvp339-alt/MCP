@@ -16,6 +16,9 @@ EXPECTED_TOOLS = {
     "cnc_read_spindle_history": "CNC 主軸回転数履歴",
     "cnc_investigate_alarms": "CNC アラーム自動調査",
     "cnc_shift_report": "CNC 引き継ぎ・日報",
+    "cnc_detect_trends": "CNC 繰り返し・傾向の検出",
+    "cnc_explain_alarm": "アラームの新人向け説明",
+    "cnc_training_quiz": "アラームのクイズ",
 }
 
 EXPECTED_PROMPTS = {
@@ -23,6 +26,8 @@ EXPECTED_PROMPTS = {
     "investigate_alarms": "アラームの原因調査",
     "check_pmc_signal": "PMC 信号の状態確認",
     "make_shift_report": "引き継ぎ・日報の作成",
+    "check_trends": "傾向の確認",
+    "training_quiz": "新人向けアラームクイズ",
 }
 
 
@@ -35,6 +40,7 @@ async def test_tools_registered_with_titles():
         assert tools[name].annotations.destructive_hint is False
     # 信号名検索は CNC にアクセスしない
     assert tools["cnc_find_pmc_signal"].annotations.open_world_hint is False
+    assert tools["cnc_explain_alarm"].annotations.open_world_hint is False
     assert tools["cnc_read_alarms"].annotations.open_world_hint is True
 
 

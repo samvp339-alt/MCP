@@ -7,8 +7,8 @@
   /pmc?type=R&start=100&data_type=byte&count=1
                                             PMC の値
   /history/alarms?since=<ISO8601>&limit=50  アラームの発生・解除の履歴
-  /history/spindles?since=<ISO8601>&name=S1&limit=120
-                                            主軸回転数の統計とサンプル
+  /history/spindles?since=<ISO8601>&until=<ISO8601>&name=S1&limit=120
+                                            主軸回転数の統計とサンプル（until は省略可）
 
 エラー応答: {"error": {"code": "...", "message": "..."}}
   400 入力エラー / 404 不明なパス / 502 CNC 読み取りエラー /
@@ -63,14 +63,16 @@ def _int_param(query: dict, name: str, default: int | None = None) -> int:
         raise BadRequest(f"パラメータ {name} は整数で指定してください: {value!r}") from None
 
 
-def _since_param(query: dict) -> str:
-    since = _param(query, "since")
+def _since_param(query: dict, name: str = "since", required: bool = True) -> str | None:
+    since = _param(query, name)
     if not since:
-        raise BadRequest("パラメータ since（ISO 8601 の日時）が必要です")
+        if not required:
+            return None
+        raise BadRequest(f"パラメータ {name}（ISO 8601 の日時）が必要です")
     try:
         dt = datetime.fromisoformat(since)
     except ValueError:
-        raise BadRequest(f"since の形式が不正です: {since!r}（例: 2026-11-30T09:00:00+09:00）") from None
+        raise BadRequest(f"{name} の形式が不正です: {since!r}（例: 2026-11-30T09:00:00+09:00）") from None
     # 保存している時刻表現（ローカル時刻・オフセット付き）にそろえる
     return dt.astimezone().isoformat(timespec="seconds")
 
@@ -215,7 +217,8 @@ class CollectorHandler(BaseHTTPRequestHandler):
         if not 1 <= limit <= HISTORY_MAX_LIMIT:
             raise BadRequest(f"limit は 1〜{HISTORY_MAX_LIMIT} で指定してください: {limit}")
         name = _param(query, "name") or None
-        return {"source": self.backend.source, "since": since, **history.spindle_history(since, name, limit)}
+        until = _since_param(query, "until", required=False)
+        return {"source": self.backend.source, "since": since, **history.spindle_history(since, name, limit, until)}
 
     # --- 応答 -----------------------------------------------------------------
 

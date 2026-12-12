@@ -19,7 +19,7 @@ FANUC CNC（CNC GUIDE / 実機）のアラーム・主軸回転数・PMC を読�
 │   │   ├── __init__.py  # register_tools()（表示名・読み取り専用の注釈を付けて登録）
 │   │   └── cnc.py       # CNC ツール（cnc_read_* / cnc_find_pmc_signal）
 │   ├── cnc/             # 収集ツールとの接続部（HttpCollector / FakeCollector）、参照データ（CSV）、
-│   │                    # 自動調査・引き継ぎ/日報の集計（analysis.py）
+│   │                    # 自動調査・引き継ぎ/日報（analysis.py）、傾向の検出（trends.py）、新人の教育（training.py）
 │   └── utils/
 │       └── logger.py    # ロギング設定（stderr 出力）
 ├── cnc_collector/       # CNC データ収集ツール（別プロセス・32bit Python。履歴の SQLite 記録も担当）
@@ -117,7 +117,10 @@ Fwlib32.dll は 32bit DLL のため、64bit の MCP サーバからは読み込�
 | `cnc_read_alarm_history` | CNC アラーム履歴 | 過去のアラームの発生・解除（解説付き） |
 | `cnc_read_spindle_history` | CNC 主軸回転数履歴 | 過去の回転数の統計（最小・最大・平均）と最近の記録 |
 | `cnc_investigate_alarms` | CNC アラーム自動調査 | 解説・発生回数（24 時間 / 7 日）・前回の発生・関連 PMC 信号・主軸の様子をまとめ、報告文も返す |
-| `cnc_shift_report` | CNC 引き継ぎ・日報 | 直近 N 時間のアラーム回数・発生時間、主軸の回転割合を集計し、引き継ぎ事項と本文（Markdown）を返す |
+| `cnc_shift_report` | CNC 引き継ぎ・日報 | 直近 N 時間のアラーム回数・発生時間、主軸の回転割合を集計し、引き継ぎ事項と本文（Markdown）を返す。過去 7 日間と比べた傾向も入る |
+| `cnc_detect_trends` | CNC 繰り返し・傾向の検出 | 直近 N 時間（既定 24）を過去 7 日間と比べ、アラームの増加・新規・繰り返し・減少と、主軸の回転割合・回転数の変化を返す |
+| `cnc_explain_alarm` | アラームの新人向け説明 | 種別の説明・内容・原因・確認手順・対処・安全上の注意・連絡する条件をまとめる（CNC にはアクセスしない） |
+| `cnc_training_quiz` | アラームのクイズ | `alarm_guide.csv` から原因・対処を問う選択式の問題を作る。この機械で最近よく出たアラームを優先する |
 
 結果の `source` が `fake` の場合はダミーデータです。
 結果の `notes` には、回答時にユーザーへ伝えるべき補足（ダミーデータである、アラームがない など）が入ります。
@@ -132,18 +135,46 @@ Copilot Chat では `/` から選べます。
 | `investigate_alarms` | アラームの原因調査 | `cnc_investigate_alarms` → アラームごとにまとめ |
 | `check_pmc_signal` | PMC 信号の状態確認 | `cnc_find_pmc_signal` → `cnc_read_pmc` → ON/OFF |
 | `make_shift_report` | 引き継ぎ・日報の作成 | `cnc_shift_report` → 引き継ぎ事項 |
+| `check_trends` | 傾向の確認 | `cnc_detect_trends` → 増えている・新しいアラームは `cnc_explain_alarm` で補足 |
+| `training_quiz` | 新人向けアラームクイズ | `cnc_training_quiz` → 1 問ずつ出題し、回答を聞いてから正誤と解説 |
 
 ### アラーム解説・PMC 信号名（CSV）
 
 | ファイル | 列 | 内容 |
 |---|---|---|
-| `data/alarm_guide.csv` | `code,title,cause,action,signals` | アラームコード（例: PS0010）ごとの内容・原因・対処。`signals` は自動調査で状態を確認する PMC 信号（`X8.4` や信号名を `;` 区切り。省略可） |
+| `data/alarm_guide.csv` | `code,title,cause,action,signals,steps,caution,escalate` | アラームコード（例: PS0010）ごとの内容・原因・対処。`signals` 以降は省略可（下表） |
+| `data/alarm_types.csv` | `type,name,description` | アラーム種別（PS, SV など）の説明。新人向けの説明に使う |
 | `data/pmc_signals.csv` | `address,bit,name,comment` | PMC アドレス（例: X8）とビット（0〜7。空欄ならアドレス全体）ごとの信号名・説明 |
+
+`alarm_guide.csv` の省略できる列:
+
+| 列 | 内容 | 使われるところ |
+|---|---|---|
+| `signals` | 状態を確認する PMC 信号（`X8.4` や信号名を `;` 区切り） | 自動調査 |
+| `steps` | 現場での確認手順（`;` 区切り。順番どおり） | 自動調査・新人向け説明 |
+| `caution` | 安全上の注意・やってはいけないこと | 自動調査・新人向け説明 |
+| `escalate` | 自分で対応せず連絡する条件と連絡先 | 自動調査・新人向け説明（未登録なら「判断に迷ったら連絡」の一般的な案内） |
 
 - 入っている行は**記入例**です（【記入例・要確認】と書いてあります）。機械のマニュアルやラダーのシンボル表を見て、正しい内容に書き換えてください。
 - Excel で編集してかまいません。UTF-8 と Shift_JIS（Excel の「CSV（コンマ区切り）」）のどちらでも読めます。
 - 保存すると次の呼び出しから反映されます（サーバの再起動は不要）。不正な行は読み飛ばし、ログに出します。
-- 場所は `.env` の `ALARM_GUIDE_PATH` / `PMC_SIGNALS_PATH` で変えられます。
+- 場所は `.env` の `ALARM_GUIDE_PATH` / `PMC_SIGNALS_PATH` / `ALARM_TYPES_PATH` で変えられます。
+- 新人向けの説明とクイズは、CSV に書かれた内容だけを使います。教材として使う前に、記入例を正しい内容に書き換えてください。
+
+### 繰り返しと傾向の判定
+
+直近の期間（既定 24 時間）を、その前の基準期間（既定 7 日間）と比べます。基準期間の回数は、直近の期間と同じ長さあたりの平均にならします。
+
+| 傾向 | 条件 |
+|---|---|
+| 増加 | 直近 3 回以上、かつ基準期間の平均の 2 倍以上 |
+| 新規 | 基準期間には出ておらず、直近に出た |
+| 繰り返し | 直近 3 回以上（増加ではない） |
+| 減少 | 基準期間に平均 1 回以上出ていたが、直近は 0 回 |
+| 主軸 | 回転中の割合が 20 ポイント以上、回転中の平均回転数が 20% 以上変わった、最大回転数が基準期間の最大の 1.1 倍を超えた（記録が直近・基準とも 30 件以上のとき） |
+
+- 基準期間の記録がない（記録を始めたばかり）ときは「繰り返し」だけを判定します。
+- 判定は気づくきっかけで、故障の予兆と断定するものではありません。
 
 ### 履歴（SQLite）
 
@@ -160,7 +191,7 @@ MCP サーバは質問されたときにしか動かないため、自動で知�
 
 - **新しいアラームが出たとき**: 自動調査の報告文。内容は `cnc_investigate_alarms` と同じで、解説、直近 24 時間 / 7 日の発生回数、前回の発生、`signals` 列の PMC 信号の ON / OFF、主軸の様子です。
   起動時にすでに出ていたアラームは通知しません（`--notify-existing` で通知します）。同じコードは `NOTIFY_COOLDOWN`（既定 300 秒）の間、再通知しません。
-- **`NOTIFY_REPORT_TIMES` の時刻**: 前の時刻からの引き継ぎ・日報。たとえば `08:00,20:00` なら、08:00 に 20:00 からの 12 時間分を送ります。時刻が 1 つなら 24 時間分です。
+- **`NOTIFY_REPORT_TIMES` の時刻**: 前の時刻からの引き継ぎ・日報（過去 7 日間と比べた傾向を含む）。たとえば `08:00,20:00` なら、08:00 に 20:00 からの 12 時間分を送ります。時刻が 1 つなら 24 時間分です。
 
 送り先は次の 2 つです（両方使えます）。
 
@@ -212,13 +243,13 @@ FOCAS2 の DLL は FANUC の配布物なのでリポジトリには含めませ�
 | `GET /spindles` | 主軸の実回転数 |
 | `GET /pmc?type=R&start=100&data_type=byte&count=1` | PMC の値 |
 | `GET /history/alarms?since=<ISO8601>&limit=50` | アラームの発生・解除の履歴 |
-| `GET /history/spindles?since=<ISO8601>&name=S1&limit=120` | 主軸回転数の統計と最近の記録 |
+| `GET /history/spindles?since=<ISO8601>&until=<ISO8601>&name=S1&limit=120` | 主軸回転数の統計と最近の記録（`until` は省略可） |
 
 エラー時は `{"error": {"code": "...", "message": "..."}}`（400 入力エラー / 502 CNC 読み取りエラー / 503 履歴が無効 / 500 想定外）。
 
 ### 設定
 
-MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`、`ALARM_GUIDE_PATH`、`PMC_SIGNALS_PATH`
+MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`、`ALARM_GUIDE_PATH`、`PMC_SIGNALS_PATH`、`ALARM_TYPES_PATH`
 通知プロセス（`.env`）: `NOTIFY_POLL_INTERVAL`、`NOTIFY_COOLDOWN`、`NOTIFY_DIR`、`NOTIFY_WEBHOOK_URL`、`NOTIFY_WEBHOOK_FORMAT`、`NOTIFY_REPORT_TIMES`
 収集ツール側（環境変数またはオプション）: `COLLECTOR_PORT`、`COLLECTOR_BACKEND`、`FOCAS_DLL_PATH`、`CNC_HOST`、`CNC_PORT`、`CNC_TIMEOUT`、`COLLECTOR_DB`、`COLLECTOR_RECORD_INTERVAL`、`COLLECTOR_RETENTION_DAYS`
 

@@ -31,6 +31,7 @@ class Settings:
     # 参照データ（CSV）。結果にアラーム解説や PMC 信号名を付けるのに使う
     alarm_guide_path: str = os.getenv("ALARM_GUIDE_PATH", str(PROJECT_ROOT / "data" / "alarm_guide.csv"))
     pmc_signals_path: str = os.getenv("PMC_SIGNALS_PATH", str(PROJECT_ROOT / "data" / "pmc_signals.csv"))
+    alarm_types_path: str = os.getenv("ALARM_TYPES_PATH", str(PROJECT_ROOT / "data" / "alarm_types.csv"))
 
     # 通知プロセス（my-mcp-notifier）
     notify_poll_interval: float = float(os.getenv("NOTIFY_POLL_INTERVAL", "10"))  # アラームを確認する間隔 [秒]

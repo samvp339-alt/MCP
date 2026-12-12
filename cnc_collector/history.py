@@ -117,10 +117,13 @@ class HistoryStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def spindle_history(self, since: str, name: str | None, limit: int) -> dict:
-        """since 以降の主軸ごとの統計と、新しいものから limit 件のサンプル（古い順）を返す。"""
+    def spindle_history(self, since: str, name: str | None, limit: int, until: str | None = None) -> dict:
+        """since 以降（until があればその前まで）の主軸ごとの統計と、新しいものから limit 件のサンプル（古い順）を返す。"""
         where = "recorded_at >= ?"
         params: list = [since]
+        if until:
+            where += " AND recorded_at < ?"
+            params.append(until)
         if name:
             where += " AND name = ?"
             params.append(name)

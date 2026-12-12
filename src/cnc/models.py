@@ -36,6 +36,17 @@ class AlarmGuide(BaseModel):
     signals: list[str] = Field(
         default_factory=list, description="調査で確認する PMC 信号（アドレス X8.4 か信号名。alarm_guide.csv の signals 列）"
     )
+    steps: list[str] = Field(default_factory=list, description="現場での確認手順（順番どおり。steps 列）")
+    caution: str = Field(default="", description="安全上の注意・やってはいけないこと（caution 列）")
+    escalate: str = Field(default="", description="自分で対応せず連絡する条件と連絡先（escalate 列）")
+
+
+class AlarmTypeInfo(BaseModel):
+    """アラーム種別（PS, SV など）の説明（data/alarm_types.csv から読み込む）。"""
+
+    type: str = Field(description="種別（PS, SV など）")
+    name: str = Field(description="種別の名前")
+    description: str = Field(default="", description="どんなときに出るアラームか")
 
 
 class Alarm(BaseModel):
@@ -356,5 +367,96 @@ class ShiftReport(BaseModel):
     alarms: list[AlarmSummary] = Field(description="コードごとの集計（回数の多い順）")
     spindles: list[SpindleRunSummary] = Field(description="主軸ごとの回転状況")
     highlights: list[str] = Field(description="引き継ぎ事項（そのまま伝えられる文）")
+    trends: list[str] = Field(default_factory=list, description="過去 7 日間と比べた傾向（そのまま伝えられる文）")
     report: str = Field(description="引き継ぎ・日報の本文（Markdown。そのまま共有できる）")
+    notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
+
+
+# ---------------------------------------------------------------------------
+# 繰り返しと傾向
+# ---------------------------------------------------------------------------
+
+
+class AlarmTrend(BaseModel):
+    """直近の期間と基準期間を比べたアラームの傾向。"""
+
+    code: str = Field(description="アラームコード")
+    message: str = Field(description="メッセージ")
+    title: str | None = Field(default=None, description="解説の内容（未登録なら null）")
+    kind: str = Field(description="傾向（増加 / 新規 / 繰り返し / 減少）")
+    recent_count: int = Field(description="直近の期間の発生回数")
+    baseline_count: int = Field(description="基準期間の発生回数")
+    baseline_avg: float = Field(description="基準期間の、直近の期間と同じ長さあたりの平均回数")
+    description: str = Field(description="傾向の説明文")
+
+
+class SpindleTrend(BaseModel):
+    """直近の期間と基準期間を比べた主軸の様子。"""
+
+    name: str = Field(description="主軸名")
+    recent_running_ratio: float | None = Field(default=None, description="直近の回転中の割合（0〜1）")
+    baseline_running_ratio: float | None = Field(default=None, description="基準期間の回転中の割合（0〜1）")
+    recent_avg_running_rpm: float | None = Field(default=None, description="直近の回転中の平均 [min^-1]")
+    baseline_avg_running_rpm: float | None = Field(default=None, description="基準期間の回転中の平均 [min^-1]")
+    recent_max_rpm: int = Field(description="直近の最大 [min^-1]")
+    baseline_max_rpm: int = Field(description="基準期間の最大 [min^-1]")
+    changes: list[str] = Field(default_factory=list, description="いつもと違う点（なければ空）")
+
+
+class TrendResult(BaseModel):
+    """繰り返しと傾向の検出結果。"""
+
+    source: str = Field(description=SOURCE_DESC)
+    period_start: str = Field(description="直近の期間の開始日時")
+    period_end: str = Field(description="直近の期間の終了日時（作成日時）")
+    baseline_start: str = Field(description="基準期間の開始日時（終了は period_start）")
+    alarms: list[AlarmTrend] = Field(description="傾向のあるアラーム（増加・新規・繰り返し・減少の順）")
+    spindles: list[SpindleTrend] = Field(description="主軸ごとの比較")
+    findings: list[str] = Field(description="見つかった傾向（そのまま伝えられる文）")
+    report: str = Field(description="傾向の報告文（Markdown）")
+    notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
+
+
+# ---------------------------------------------------------------------------
+# 新人の教育
+# ---------------------------------------------------------------------------
+
+
+class AlarmExplanation(BaseModel):
+    """新人向けのアラームの説明。"""
+
+    code: str = Field(description="アラームコード")
+    type: str = Field(description="種別（PS, SV など）")
+    type_info: AlarmTypeInfo | None = Field(default=None, description="種別の説明（alarm_types.csv。未登録なら null）")
+    guide: AlarmGuide | None = Field(default=None, description="解説・確認手順・注意・連絡条件（未登録なら null）")
+
+
+class ExplainResult(BaseModel):
+    """新人向けのアラーム説明の結果。"""
+
+    code: str = Field(description="調べたアラームコード")
+    found: bool = Field(description="解説が登録されていれば true")
+    explanation: AlarmExplanation
+    text: str = Field(description="新人向けの説明文（Markdown。そのまま渡せる）")
+    notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
+
+
+class QuizQuestion(BaseModel):
+    """アラームのクイズ 1 問。"""
+
+    number: int = Field(description="問題番号（1 始まり）")
+    code: str = Field(description="出題したアラームコード")
+    question: str = Field(description="問題文")
+    choices: list[str] = Field(description="選択肢（番号は 1 始まり）")
+    answer: int = Field(description="正解の選択肢の番号（1 始まり）。回答を聞くまでユーザーに見せない")
+    explanation: str = Field(description="正解の解説")
+
+
+class QuizResult(BaseModel):
+    """アラームのクイズ。"""
+
+    source: str | None = Field(default=None, description="履歴の取得元（履歴を使わなかったら null）")
+    count: int = Field(description="問題数")
+    frequent_codes: list[str] = Field(description="この機械で最近よく出たアラーム（優先して出題した順）")
+    questions: list[QuizQuestion]
     notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
