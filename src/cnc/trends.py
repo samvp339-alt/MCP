@@ -14,8 +14,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from src.cnc.common import DISCLAIMER, REPEAT_THRESHOLD, fmt_time, iso, now_local, parse_ts
 from src.cnc.collector import CncCollector
+from src.cnc.common import DISCLAIMER, REPEAT_THRESHOLD, fmt_time, iso, now_local, parse_ts
 from src.cnc.models import NOTE_FAKE, AlarmCount, AlarmTrend, SpindleStats, SpindleTrend, TrendResult
 from src.cnc.reference import get_reference
 

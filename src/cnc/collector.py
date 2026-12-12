@@ -29,7 +29,6 @@ from src.cnc.models import (
     SpindleStats,
 )
 
-
 T = TypeVar("T")
 
 
@@ -135,7 +134,7 @@ class HttpCollector:
                 f"CNC データ収集ツールに接続できません（{self.base_url}）。"
                 f"収集ツール（python -m cnc_collector）を起動するようユーザーに依頼してください: {e.reason}"
             ) from e
-        except (TimeoutError, socket.timeout) as e:
+        except TimeoutError as e:
             raise CncError(self._timeout_message()) from e
         except json.JSONDecodeError as e:
             raise CncError("CNC データ収集ツールの応答が JSON ではありません") from e
@@ -162,7 +161,7 @@ class HttpCollector:
     def _error_message(e: HTTPError) -> str:
         try:
             err = json.load(e)["error"]
-        except Exception:
+        except Exception:  # noqa: BLE001 - エラー応答の本文が読めなくても、HTTP の状態だけは返す
             return f"HTTP {e.code} {e.reason}"
         message = f"{err['code']}: {err['message']}"
         hint = ERROR_HINTS.get(err["code"])

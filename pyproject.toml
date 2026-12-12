@@ -13,6 +13,7 @@ dependencies = [
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",
+    "ruff>=0.17",
 ]
 
 [project.scripts]
@@ -31,3 +32,21 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["."]  # cnc_collector（別プログラム）をテストから import するため
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+# F: 未使用・未定義の名前 / E, W: 書き方 / I: import の順番 / UP: 新しい書き方
+# B: よくある誤り / BLE: 例外の握りつぶし / N: 命名 / A: 組み込み名の上書き / RUF: ruff 独自
+select = ["E", "F", "W", "I", "UP", "B", "BLE", "N", "A", "RUF"]
+ignore = [
+    "E501",    # 行の長さ（日本語の文言が長くなるため、整形は人が判断する）
+    "RUF001",  # 全角の記号（（）、：など）を使う日本語の文言のため
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["RUF059"]  # テストでは、戻り値の一部だけを使う展開を許す

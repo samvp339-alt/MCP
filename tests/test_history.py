@@ -174,7 +174,7 @@ async def test_history_disabled_error_has_hint(collector_service):
     url, _ = collector_service
     cnc.set_collector(HttpCollector(url, timeout=5))
     try:
-        with pytest.raises(ToolError, match="HISTORY_DISABLED.*--db を指定して起動"):
+        with pytest.raises(ToolError, match=r"HISTORY_DISABLED.*--db を指定して起動"):
             await mcp.call_tool("cnc_read_alarm_history", {})
     finally:
         cnc.set_collector(None)

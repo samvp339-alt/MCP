@@ -23,13 +23,13 @@ class BearerAuth:
         if not token:
             raise ValueError("token が空です")
         self.app = app
-        self._expected = f"Bearer {token}".encode("utf-8")
+        self._expected = f"Bearer {token}".encode()
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "http":
             given = dict(scope.get("headers") or []).get(b"authorization", b"")
             if not hmac.compare_digest(given, self._expected):
-                body = '{"error": {"code": "UNAUTHORIZED", "message": "認証トークンが正しくありません"}}'.encode("utf-8")
+                body = '{"error": {"code": "UNAUTHORIZED", "message": "認証トークンが正しくありません"}}'.encode()
                 await send({
                     "type": "http.response.start",
                     "status": 401,

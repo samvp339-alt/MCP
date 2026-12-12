@@ -113,7 +113,7 @@ def make_quiz(
             pool = sorted({getattr(g, field) for c, g in guides.items() if c != code} - {correct, ""})
             if not correct or not pool:
                 continue
-            choices = rng.sample(pool, min(3, len(pool))) + [correct]
+            choices = [*rng.sample(pool, min(3, len(pool))), correct]
             rng.shuffle(choices)
             questions.append(
                 QuizQuestion(

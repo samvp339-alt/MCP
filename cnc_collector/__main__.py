@@ -14,7 +14,6 @@ import logging
 import os
 import struct
 import sys
-
 from pathlib import Path
 
 from cnc_collector.api import make_server

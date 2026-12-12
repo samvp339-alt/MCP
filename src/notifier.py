@@ -38,8 +38,8 @@ from urllib.request import Request, urlopen
 
 from config.settings import settings
 from src.cnc.analysis import alarm_headline, investigate_alarms, make_shift_report, render_investigation
-from src.cnc.common import fmt_duration, fmt_time, iso, now_local
 from src.cnc.collector import CncCollector, CncError, create_collector
+from src.cnc.common import fmt_duration, fmt_time, iso, now_local
 from src.cnc.models import Alarm
 from src.utils.logger import get_logger
 
@@ -282,7 +282,7 @@ class Notifier:
         for sink in self.sinks:
             try:
                 sink.send(kind, title, body, at)
-            except Exception as e:  # 送り先の失敗でプロセスは止めない
+            except Exception as e:  # noqa: BLE001 - 送り先の失敗でプロセスは止めない
                 self._failed_sinks.add(id(sink))
                 logger.warning("%s への送信に失敗しました（%d 秒後に再送します）: %s", sink, SEND_RETRY_INTERVAL, e)
                 self._queue(PendingSend(
@@ -344,7 +344,7 @@ class Notifier:
                 note = f"> 送信できなかった通知です（送り先: {item.sink}、理由: {reason}、最後のエラー: {item.error}）\n\n"
                 FileSink(self.failed_dir).send(f"{item.kind}_{item.sink}", item.title, note + item.body, item.at)
                 saved = f"。{self.failed_dir} に保存しました"
-            except Exception:  # noqa: BLE001
+            except Exception:  # 保存の失敗で常駐を止めない（ログに残す）
                 logger.exception("送れなかった通知を保存できませんでした: %s", item.title)
         logger.error("%s への送信をあきらめました（%s）: %s%s", item.sink, reason, item.title, saved)
 
@@ -553,7 +553,7 @@ class Notifier:
         for name, check in checks:
             try:
                 check(now)
-            except Exception as e:  # noqa: BLE001 - 常駐プロセスはどんなエラーでも止めない
+            except Exception as e:  # 常駐プロセスはどんなエラーでも止めない
                 key = f"{type(e).__name__}: {e}"
                 if self._unexpected.get(name) != key:  # 同じエラーのトレースバックは 1 回だけ出す
                     logger.exception("%s で想定外のエラーが起きました（次の確認で再試行します）", name)

@@ -45,11 +45,11 @@ PURGE_INTERVAL_SEC = 3600
 REQUEST_TIMEOUT_SEC = 5  # クライアントが要求を送り終えるまで待つ時間
 
 
-class BadRequest(Exception):
+class BadRequestError(Exception):
     pass
 
 
-class HistoryDisabled(Exception):
+class HistoryDisabledError(Exception):
     pass
 
 
@@ -62,18 +62,18 @@ def _int_param(query: dict, name: str, default: int | None = None) -> int:
     value = _param(query, name)
     if value is None:
         if default is None:
-            raise BadRequest(f"パラメータ {name} が必要です")
+            raise BadRequestError(f"パラメータ {name} が必要です")
         return default
     try:
         return int(value)
     except ValueError:
-        raise BadRequest(f"パラメータ {name} は整数で指定してください: {value!r}") from None
+        raise BadRequestError(f"パラメータ {name} は整数で指定してください: {value!r}") from None
 
 
 def _limit_param(query: dict, default: int) -> int:
     limit = _int_param(query, "limit", default)
     if not 1 <= limit <= HISTORY_MAX_LIMIT:
-        raise BadRequest(f"limit は 1〜{HISTORY_MAX_LIMIT} で指定してください: {limit}")
+        raise BadRequestError(f"limit は 1〜{HISTORY_MAX_LIMIT} で指定してください: {limit}")
     return limit
 
 
@@ -82,11 +82,11 @@ def _since_param(query: dict, name: str = "since", required: bool = True) -> str
     if not since:
         if not required:
             return None
-        raise BadRequest(f"パラメータ {name}（ISO 8601 の日時）が必要です")
+        raise BadRequestError(f"パラメータ {name}（ISO 8601 の日時）が必要です")
     try:
         dt = datetime.fromisoformat(since)
     except ValueError:
-        raise BadRequest(f"{name} の形式が不正です: {since!r}（例: 2026-11-30T09:00:00+09:00）") from None
+        raise BadRequestError(f"{name} の形式が不正です: {since!r}（例: 2026-11-30T09:00:00+09:00）") from None
     # 保存している時刻表現（ローカル時刻・オフセット付き）にそろえる
     return dt.astimezone().isoformat(timespec="seconds")
 
@@ -134,7 +134,7 @@ class CollectorServer(HTTPServer):
         """fn を実行し、例外はログに残して続ける（同じエラーのトレースバックは 1 回だけ出す）。"""
         try:
             fn()
-        except Exception as e:  # noqa: BLE001 - 常駐プロセスは止めない
+        except Exception as e:  # 常駐プロセスは止めない（記録・削除の失敗はログに残して続ける）
             key = f"{type(e).__name__}: {e}"
             if self._service_errors.get(name) != key:
                 logger.exception("履歴の %s に失敗しました（次の間隔で再試行します）", name)
@@ -176,7 +176,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
     # ソケットの読み書きにタイムアウトを付け、その接続を切って次に進む。
     timeout = REQUEST_TIMEOUT_SEC
 
-    def do_GET(self) -> None:  # noqa: N802 (http.server の命名規則)
+    def do_GET(self) -> None:  # 名前は http.server の決まり
         url = urlsplit(self.path)
         if not self._authorized():
             self._error(401, "UNAUTHORIZED", "認証トークンが正しくありません")
@@ -197,9 +197,9 @@ class CollectorHandler(BaseHTTPRequestHandler):
             return
         try:
             self._json(200, route(query))
-        except BadRequest as e:
+        except BadRequestError as e:
             self._error(400, "BAD_REQUEST", str(e))
-        except HistoryDisabled as e:
+        except HistoryDisabledError as e:
             self._error(503, "HISTORY_DISABLED", str(e))
         except BackendError as e:
             logger.warning("%s: %s", url.path, e)
@@ -213,7 +213,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
         if token is None:
             return True
         given = (self.headers.get("Authorization") or "").encode("utf-8")
-        return hmac.compare_digest(given, f"Bearer {token}".encode("utf-8"))
+        return hmac.compare_digest(given, f"Bearer {token}".encode())
 
     @property
     def backend(self):
@@ -221,7 +221,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
 
     def _require_history(self) -> HistoryStore:
         if self.server.history is None:
-            raise HistoryDisabled("履歴の記録が無効です。収集ツールを --db を指定して起動してください")
+            raise HistoryDisabledError("履歴の記録が無効です。収集ツールを --db を指定して起動してください")
         return self.server.history
 
     # --- エンドポイント ---------------------------------------------------------
@@ -248,17 +248,17 @@ class CollectorHandler(BaseHTTPRequestHandler):
     def _pmc(self, query: dict) -> dict:
         adr_type = (_param(query, "type") or "").upper()
         if adr_type not in PMC_ADDRESS_TYPES:
-            raise BadRequest(f"type が不正です: {adr_type!r}（対応: {', '.join(PMC_ADDRESS_TYPES)}）")
+            raise BadRequestError(f"type が不正です: {adr_type!r}（対応: {', '.join(PMC_ADDRESS_TYPES)}）")
         data_type = (_param(query, "data_type") or "byte").lower()
         if data_type not in PMC_DATA_TYPES:
-            raise BadRequest(f"data_type が不正です: {data_type!r}（byte / word / long）")
+            raise BadRequestError(f"data_type が不正です: {data_type!r}（byte / word / long）")
         start = _int_param(query, "start")
         count = _int_param(query, "count", 1)
         if not 1 <= count <= PMC_MAX_COUNT:
-            raise BadRequest(f"count は 1〜{PMC_MAX_COUNT} で指定してください: {count}")
+            raise BadRequestError(f"count は 1〜{PMC_MAX_COUNT} で指定してください: {count}")
         _, size = PMC_DATA_TYPES[data_type]
         if start < 0 or start + count * size - 1 > PMC_MAX_ADDRESS:
-            raise BadRequest(f"アドレス範囲が不正です（0〜{PMC_MAX_ADDRESS}）")
+            raise BadRequestError(f"アドレス範囲が不正です（0〜{PMC_MAX_ADDRESS}）")
 
         values = self.backend.read_pmc(adr_type, start, data_type, count)
         return {"source": self.backend.source, "type": adr_type, "start": start, "data_type": data_type, "values": values}
