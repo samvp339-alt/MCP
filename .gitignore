@@ -19,3 +19,6 @@ data/reports/
 
 # 通知プロセスの状態（日報を最後に送った時刻）
 data/notifier_state.json
+
+# ツール選択の自動評価の結果（evals/tool_selection.py）
+data/eval/

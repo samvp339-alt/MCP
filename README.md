@@ -31,6 +31,7 @@ FANUC CNC（CNC GUIDE / 実機）のアラーム・主軸回転数・PMC を読�
 ├── data/                # アラーム解説・PMC 信号名の CSV、履歴 DB（DB は Git 管理外）
 ├── docs/
 │   └── tool_selection_eval.md  # ツール選択の評価用 質問リスト
+├── evals/               # ツール選択の自動評価（Claude API。質問と採点基準は cases.py）
 ├── tests/
 └── config/
     └── settings.py      # 環境変数 / .env から設定を読み込む
@@ -361,11 +362,29 @@ MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`CNC_MACHIN
 1. 用途に合うモジュール（`src/tools/cnc.py` / `summary.py` / `education.py`、または新しいモジュール）に関数を書く。ツール名は関数名になるので `cnc_` で始める。収集処理は `runtime.run_cnc()` で呼ぶ
 2. `ToolSpec(関数, "表示名")` をそのモジュールの `*_TOOLS` に加える（新しいモジュールなら `src/tools/__init__.py` の `ALL_TOOLS` にも加える）
 3. `src/server.py` の `INSTRUCTIONS`（ツールの使い分け・できないこと）を更新する
-4. 必要なら `src/prompts.py` の調査手順と、`docs/tool_selection_eval.md` の評価用の質問を更新する
+4. 必要なら `src/prompts.py` の調査手順と、`docs/tool_selection_eval.md` の評価用の質問（`evals/cases.py` も）を更新する
+5. ツール選択の自動評価で、期待どおりのツールが選ばれるか確かめる（下記）
 
 型ヒントと docstring から入力スキーマと説明文が自動生成されます。
 説明文と引数の `description` は、Copilot などがツールを選ぶ唯一の手がかりです。
 「使う場面」「返す内容」「使わない場面」を必ず書いてください（`tests/test_tools.py` で確認しています）。
+
+## ツール選択の自動評価
+
+`docs/tool_selection_eval.md` の質問を Claude API に送り、期待どおりのツールが呼ばれたかを ○ / △ / × で採点します。
+ツールの説明文と `INSTRUCTIONS` は MCP サーバと同じものを渡し、呼ばれたツールはダミーデータで実行します（CNC・収集ツールは不要）。
+**Claude API の料金がかかります**（全問 1 回で、問い合わせはおよそ 100〜150 回）。
+
+```powershell
+ant auth login                                                   # または環境変数 ANTHROPIC_API_KEY
+uv run --extra eval python -m evals.tool_selection --dry-run      # API を呼ばずに質問を確認
+uv run --extra eval python -m evals.tool_selection --only 11-18 --repeat 3
+uv run --extra eval python -m evals.tool_selection                # 全問（結果は data/eval/ に .md と .json）
+```
+
+- 質問と採点基準は `evals/cases.py`（質問リストと同じ番号）。Prompt の選択など手で確かめる項目は含みません
+- 実際のクライアント（Copilot など）とはモデルも呼び方も違うため、目安として使い、最後は質問リストで手で確かめてください
+- MCP サーバの起動中で .venv がロックされているときは `uv run --no-sync --with anthropic python -m evals.tool_selection`
 
 ## 依存関係の追加
 

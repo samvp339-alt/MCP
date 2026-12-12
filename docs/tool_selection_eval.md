@@ -3,6 +3,9 @@
 Copilot（Agent モード）などに質問を入力し、**期待するツールが呼ばれるか**を確かめるためのチェックリストです。
 ツールの説明文や `INSTRUCTIONS`（[src/server.py](../src/server.py)）を変えたら、このリストで確認し直してください。
 
+Claude API で自動で試すこともできます（`python -m evals.tool_selection`。README の「ツール選択の自動評価」）。
+質問と採点基準は [evals/cases.py](../evals/cases.py) に同じ番号で書いてあるので、質問を変えたら両方を直してください。
+
 ## 準備
 
 1. CNC データ収集ツールを起動する（ダミーデータで試す場合）

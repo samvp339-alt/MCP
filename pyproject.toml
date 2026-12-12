@@ -15,6 +15,9 @@ dev = [
     "pytest-asyncio>=0.23",
     "ruff>=0.17",
 ]
+eval = [
+    "anthropic>=2.20",  # evals/tool_selection.py（ツール選択の自動評価。Claude API）
+]
 
 [project.scripts]
 my-mcp-server = "src.server:main"

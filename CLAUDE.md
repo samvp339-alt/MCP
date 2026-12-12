@@ -15,6 +15,7 @@ uv run ruff check .                                   # lint（設定は pyproje
 uv run my-mcp-server                                  # MCP サーバ（stdio）
 uv run my-mcp-notifier --report-now --hours 8         # 通知プロセスを 1 回だけ実行
 uv run python -m cnc_collector --backend fake         # 収集ツール（ダミーデータ。127.0.0.1:8800）
+uv run --extra eval python -m evals.tool_selection --dry-run   # ツール選択の自動評価（--dry-run を外すと Claude API を呼ぶ。課金）
 uv run mcp dev src/server.py                          # MCP Inspector（画面。Node.js が必要）
 # 画面なしでツールを確認する（--method tools/call --tool-name cnc_read_status で呼び出しも可）
 npx -y @modelcontextprotocol/inspector --cli uv --directory C:/work/MCP run --no-sync my-mcp-server --method tools/list
@@ -79,7 +80,8 @@ MCP クライアント ─stdio / streamable-http─> MCP サーバ（src/, 64bi
 1. 関数名がツール名になる。`cnc_` で始める。
 2. docstring に「使う場面」「返す内容」「使わない場面」を書く（LLM がツールを選ぶ唯一の手がかり。`tests/test_tools.py` が確認する）。
 3. `src/server.py` の `INSTRUCTIONS`（ツールの使い分け・できないこと）にも書く（すべてのツールが載っているかをテストが確認する）。
-4. 必要なら `src/prompts.py` の調査手順と `docs/tool_selection_eval.md` の評価用の質問も更新する。
+4. 必要なら `src/prompts.py` の調査手順と `docs/tool_selection_eval.md` の評価用の質問も更新する
+   （質問と採点基準は `evals/cases.py` にも同じ番号である。`tests/test_eval.py` が 64 問そろっているかを確認する）。
 
 ## テスト
 
