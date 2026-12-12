@@ -9,14 +9,16 @@ MCP ツールはこの CncCollector プロトコルだけに依存する。
 
 import json
 import socket
+from datetime import datetime
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from config.settings import settings
 from src.cnc.models import (
     Alarm,
+    AlarmCount,
     AlarmEvent,
     PmcAddress,
     PmcDataType,
@@ -58,6 +60,10 @@ class CncCollector(Protocol):
         """since（ISO 8601）以降のアラームの発生・解除を新しい順に返す。"""
         ...
 
+    def read_alarm_counts(self, since: str, until: str | None = None) -> list[AlarmCount]:
+        """since 以降（until があればその前まで）のアラームのコードごとの発生回数（件数の上限なし）。"""
+        ...
+
     def read_spindle_history(
         self, since: str, spindle: str | None, limit: int, until: str | None = None
     ) -> tuple[list[SpindleStats], list[SpindleSample]]:
@@ -78,15 +84,18 @@ ERROR_HINTS = {
     "EW_NOOPT": "この機能に必要なオプションが CNC にありません。",
     "EW_BUSY": "CNC が処理中です。少し待ってから再度試してください。",
     "HISTORY_DISABLED": "履歴は記録されていません。収集ツールを --db を指定して起動する必要があります。",
+    "UNAUTHORIZED": "MCP サーバの COLLECTOR_TOKEN が、収集ツールのトークンと一致しているか確認してください。",
+    "NOT_FOUND": "収集ツールの版が古い可能性があります。MCP サーバと同じ版の収集ツールを起動してください。",
 }
 
 
 class HttpCollector:
     """CNC データ収集ツール（cnc_collector）のローカル HTTP API を呼ぶ。"""
 
-    def __init__(self, base_url: str, timeout: float) -> None:
+    def __init__(self, base_url: str, timeout: float, token: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._headers = {"Authorization": f"Bearer {token}"} if token else {}
         self.source = "http"  # 応答を受け取ると収集ツール側の値（focas / fake）で上書きされる
 
     def _timeout_message(self) -> str:
@@ -100,7 +109,7 @@ class HttpCollector:
         if params:
             url += "?" + urlencode({k: v for k, v in params.items() if v is not None})
         try:
-            with urlopen(url, timeout=self.timeout) as res:
+            with urlopen(Request(url, headers=self._headers), timeout=self.timeout) as res:
                 body = json.load(res)
         except HTTPError as e:
             raise CncError(self._error_message(e)) from e
@@ -145,6 +154,10 @@ class HttpCollector:
     def read_alarm_history(self, since: str, limit: int) -> list[AlarmEvent]:
         body = self._get("/history/alarms", {"since": since, "limit": limit})
         return [AlarmEvent(**e, active=e.get("cleared_at") is None) for e in body["events"]]
+
+    def read_alarm_counts(self, since: str, until: str | None = None) -> list[AlarmCount]:
+        body = self._get("/history/alarm_counts", {"since": since, "until": until})
+        return [AlarmCount(**c) for c in body["counts"]]
 
     def read_spindle_history(
         self, since: str, spindle: str | None, limit: int, until: str | None = None
@@ -211,6 +224,18 @@ class FakeCollector:
     def read_alarm_history(self, since: str, limit: int) -> list[AlarmEvent]:
         return [e.model_copy() for e in self.alarm_events][:limit]
 
+    def read_alarm_counts(self, since: str, until: str | None = None) -> list[AlarmCount]:
+        start = datetime.fromisoformat(since)
+        end = datetime.fromisoformat(until) if until else None
+        counts: dict[str, AlarmCount] = {}
+        for e in self.alarm_events:
+            occurred = datetime.fromisoformat(e.occurred_at)
+            if e.continued or occurred < start or (end is not None and occurred >= end):
+                continue
+            item = counts.setdefault(e.code, AlarmCount(code=e.code, message=e.message, count=0))
+            item.count += 1
+        return sorted(counts.values(), key=lambda c: (-c.count, c.code))
+
     def read_spindle_history(
         self, since: str, spindle: str | None, limit: int, until: str | None = None
     ) -> tuple[list[SpindleStats], list[SpindleSample]]:
@@ -226,7 +251,7 @@ def create_collector() -> CncCollector:
     """設定（CNC_COLLECTOR）に応じた収集処理を生成する。"""
     kind = settings.cnc_collector
     if kind == "http":
-        return HttpCollector(settings.collector_url, settings.collector_timeout)
+        return HttpCollector(settings.collector_url, settings.collector_timeout, settings.collector_token)
     if kind == "fake":
         return FakeCollector()
     raise CncError(f"CNC_COLLECTOR の値が不正です: {kind!r}（http / fake）")

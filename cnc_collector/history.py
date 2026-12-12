@@ -4,8 +4,10 @@
 - alarm_events   : アラームの発生と解除（同じアラームが続いている間は 1 行）
 - spindle_samples: 主軸の実回転数のサンプル
 
-時刻はローカル時刻の ISO 8601（例: 2026-11-30T10:15:00+09:00）で保存する。
-同じ PC 上の MCP サーバと時刻表現をそろえているので、文字列のまま大小比較できる。
+時刻は UTC の ISO 8601（例: 2026-11-30T01:15:00+00:00）で保存する。
+オフセットがそろうので、SQL の中で文字列のまま大小比較できる（夏時間やタイムゾーンの変更があっても崩れない）。
+受け取る時刻はオフセット付きならどのタイムゾーンでもよく、返す時刻はこの PC のローカル時刻にする。
+以前の版（ローカル時刻で保存）の DB は、開いたときに 1 回だけ UTC に変換する。
 
 CNC を読めない間（CNC の電源断・通信断・収集ツールの停止）は、アラームが続いているか分からない。
 そのため、発生中のアラームは「最後に読めた時刻」で区切り（interrupted=1）、
@@ -17,7 +19,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCHEMA = """
@@ -60,6 +62,23 @@ def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def to_utc(ts: str | None) -> str | None:
+    """保存用の UTC 文字列にする（オフセットがなければローカル時刻とみなす）。"""
+    if ts is None:
+        return None
+    dt = datetime.fromisoformat(ts)
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def to_local(ts: str | None) -> str | None:
+    """返す用のローカル時刻の文字列にする。"""
+    if ts is None:
+        return None
+    return datetime.fromisoformat(ts).astimezone().isoformat(timespec="seconds")
+
+
 def _key(code: str, axis: str | None) -> tuple[str, str]:
     return (code, axis or "")
 
@@ -81,6 +100,7 @@ class HistoryStore:
             for name, definition in _MIGRATIONS.items():
                 if name not in columns:
                     self._conn.execute(f"ALTER TABLE alarm_events ADD COLUMN {name} {definition}")
+            self._migrate_to_utc()
             self._conn.commit()
         # 前回の収集ツールの停止で区切られずに残った「発生中」を、最後に読めた時刻で区切る
         self.mark_unreadable()
@@ -91,15 +111,29 @@ class HistoryStore:
 
     # --- 記録 -----------------------------------------------------------------
 
-    def last_ok_at(self) -> str | None:
-        """最後に CNC を読めた（記録できた）時刻。"""
+    def _migrate_to_utc(self) -> None:
+        """ローカル時刻で保存していた以前の版の DB を UTC に変換する（1 回だけ。ロックの中で呼ぶ）。"""
+        row = self._conn.execute("SELECT value FROM collector_state WHERE key = 'time_format'").fetchone()
+        if row and row["value"] == "utc":
+            return
+        self._conn.create_function("to_utc", 1, to_utc)
+        self._conn.execute("UPDATE alarm_events SET occurred_at = to_utc(occurred_at), cleared_at = to_utc(cleared_at)")
+        self._conn.execute("UPDATE spindle_samples SET recorded_at = to_utc(recorded_at)")
+        self._conn.execute("UPDATE collector_state SET value = to_utc(value) WHERE key = 'last_ok_at'")
+        self._set_state("time_format", "utc")
+
+    def _last_ok_utc(self) -> str | None:
         with self._lock:
             row = self._conn.execute("SELECT value FROM collector_state WHERE key = 'last_ok_at'").fetchone()
         return row["value"] if row else None
 
+    def last_ok_at(self) -> str | None:
+        """最後に CNC を読めた（記録できた）時刻（ローカル時刻）。"""
+        return to_local(self._last_ok_utc())
+
     def mark_unreadable(self) -> int:
         """CNC を読めなくなったときに呼ぶ。発生中のアラームを最後に読めた時刻で区切り、件数を返す。"""
-        last_ok = self.last_ok_at()
+        last_ok = self._last_ok_utc()
         with self._lock:
             rows = self._conn.execute("SELECT id, code, axis, occurred_at FROM alarm_events WHERE cleared_at IS NULL").fetchall()
             for row in rows:
@@ -117,6 +151,7 @@ class HistoryStore:
 
         区切ったアラーム（mark_unreadable）がまだ出ていれば、続き（continued=1）として追加する。
         """
+        at = to_utc(at)
         current = {_key(a["code"], a.get("axis")): a for a in alarms}
         interrupted, self._interrupted_keys = self._interrupted_keys, set()
         with self._lock:
@@ -147,6 +182,7 @@ class HistoryStore:
         )
 
     def record_spindles(self, spindles: list[dict], at: str) -> None:
+        at = to_utc(at)
         with self._lock:
             self._conn.executemany(
                 "INSERT INTO spindle_samples (recorded_at, name, actual_rpm) VALUES (?, ?, ?)",
@@ -156,7 +192,7 @@ class HistoryStore:
 
     def purge(self, retention_days: int) -> None:
         """保存期間を過ぎたデータを消す（発生中のアラームは消さない）。"""
-        cutoff = (datetime.now().astimezone() - timedelta(days=retention_days)).isoformat(timespec="seconds")
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat(timespec="seconds")
         with self._lock:
             self._conn.execute("DELETE FROM spindle_samples WHERE recorded_at < ?", (cutoff,))
             self._conn.execute("DELETE FROM alarm_events WHERE cleared_at IS NOT NULL AND cleared_at < ?", (cutoff,))
@@ -166,6 +202,7 @@ class HistoryStore:
 
     def alarm_events(self, since: str, limit: int) -> list[dict]:
         """since 以降に発生・解除されたもの、および発生中のものを新しい順に返す。"""
+        since = to_utc(since)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT code, type, number, message, axis, occurred_at, cleared_at, interrupted, continued FROM alarm_events"
@@ -173,15 +210,42 @@ class HistoryStore:
                 " ORDER BY occurred_at DESC, id DESC LIMIT ?",
                 (since, since, limit),
             ).fetchall()
-        return [{**dict(r), "interrupted": bool(r["interrupted"]), "continued": bool(r["continued"])} for r in rows]
+        return [
+            {
+                **dict(r),
+                "occurred_at": to_local(r["occurred_at"]),
+                "cleared_at": to_local(r["cleared_at"]),
+                "interrupted": bool(r["interrupted"]),
+                "continued": bool(r["continued"]),
+            }
+            for r in rows
+        ]
+
+    def alarm_counts(self, since: str, until: str | None = None) -> list[dict]:
+        """since 以降（until があればその前まで）に発生したアラームのコードごとの回数（件数の上限なし）。
+
+        続き（continued）は新しい発生ではないので数えない。回数の多い順。
+        """
+        where = "occurred_at >= ? AND continued = 0"
+        params: list = [to_utc(since)]
+        if until:
+            where += " AND occurred_at < ?"
+            params.append(to_utc(until))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT code, MAX(message) AS message, COUNT(*) AS count FROM alarm_events WHERE {where}"
+                f" GROUP BY code ORDER BY count DESC, code",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def spindle_history(self, since: str, name: str | None, limit: int, until: str | None = None) -> dict:
         """since 以降（until があればその前まで）の主軸ごとの統計と、新しいものから limit 件のサンプル（古い順）を返す。"""
         where = "recorded_at >= ?"
-        params: list = [since]
+        params: list = [to_utc(since)]
         if until:
             where += " AND recorded_at < ?"
-            params.append(until)
+            params.append(to_utc(until))
         if name:
             where += " AND name = ?"
             params.append(name)
@@ -199,4 +263,7 @@ class HistoryStore:
                 f" ORDER BY recorded_at DESC LIMIT ?",
                 [*params, limit],
             ).fetchall()
-        return {"stats": [dict(r) for r in stats], "samples": [dict(r) for r in reversed(samples)]}
+        return {
+            "stats": [{**dict(r), "first_at": to_local(r["first_at"]), "last_at": to_local(r["last_at"])} for r in stats],
+            "samples": [{**dict(r), "recorded_at": to_local(r["recorded_at"])} for r in reversed(samples)],
+        }

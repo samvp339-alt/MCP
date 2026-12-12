@@ -13,6 +13,16 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from src.cnc.collector import CncCollector, CncError
+from src.cnc.common import (
+    DISCLAIMER,
+    HISTORY_LIMIT,
+    REPEAT_THRESHOLD,
+    fmt_duration,
+    fmt_time,
+    iso,
+    now_local,
+    parse_ts,
+)
 from src.cnc.models import (
     NOTE_FAKE,
     NOTE_NO_ALARM,
@@ -31,42 +41,15 @@ from src.cnc.models import (
     SpindleStats,
 )
 from src.cnc.reference import get_reference
+from src.cnc.trends import detect_trends
 
 INVESTIGATE_DAYS = 7  # 調査で過去の発生状況を見る期間
 SPINDLE_LOOKBACK_MIN = 10  # 調査で主軸の直前の様子を見る期間
-HISTORY_LIMIT = 1000  # 収集ツールの履歴 API の上限
-REPEAT_THRESHOLD = 3  # この回数以上を「繰り返し発生」とする（調査は 24 時間、日報は期間内）
-
-DISCLAIMER = "※ 収集データから自動でまとめた参考情報です。原因の特定と対処は、機械の状態を確認したうえで行ってください。"
 
 
 # ---------------------------------------------------------------------------
 # 共通
 # ---------------------------------------------------------------------------
-
-
-def now_local() -> datetime:
-    return datetime.now().astimezone()
-
-
-def _iso(dt: datetime) -> str:
-    return dt.isoformat(timespec="seconds")
-
-
-def _parse(ts: str) -> datetime:
-    return datetime.fromisoformat(ts)
-
-
-def fmt_time(ts: str | None) -> str:
-    """報告文用の短い日時（12/12 10:15）。"""
-    return _parse(ts).strftime("%m/%d %H:%M") if ts else "-"
-
-
-def fmt_duration(seconds: int) -> str:
-    if seconds < 60:
-        return f"{seconds} 秒"
-    hours, minutes = divmod(seconds // 60, 60)
-    return f"{hours} 時間 {minutes} 分" if hours else f"{minutes} 分"
 
 
 def _axis_key(a: Alarm) -> tuple[str, str]:
@@ -82,6 +65,11 @@ def _to_spindles(speeds: list[tuple[str, int]]) -> list[Spindle]:
     return [Spindle(number=i, name=name, actual_rpm=rpm) for i, (name, rpm) in enumerate(speeds, start=1)]
 
 
+def _at(e: AlarmEvent) -> datetime:
+    """発生日時（文字列のままだとオフセットが違うと正しく比べられないので datetime にする）。"""
+    return parse_ts(e.occurred_at)
+
+
 def event_chain(events: list[AlarmEvent], e: AlarmEvent) -> list[AlarmEvent]:
     """e が続き（continued）なら、CNC を読めなかった時間をはさんで続いている前の記録をさかのぼる。
 
@@ -91,11 +79,11 @@ def event_chain(events: list[AlarmEvent], e: AlarmEvent) -> list[AlarmEvent]:
     while chain[-1].continued:
         prev = [
             x for x in events
-            if _axis_key(x) == _axis_key(e) and x.interrupted and x.occurred_at < chain[-1].occurred_at
+            if _axis_key(x) == _axis_key(e) and x.interrupted and _at(x) < _at(chain[-1])
         ]
         if not prev:
             break
-        chain.append(max(prev, key=lambda x: x.occurred_at))
+        chain.append(max(prev, key=_at))
     return chain
 
 
@@ -103,8 +91,8 @@ def observed_seconds(chain: list[AlarmEvent], now: datetime) -> int:
     """CNC を読めていた間に発生していた秒数（読めなかった時間は含まない）。"""
     total = 0.0
     for e in chain:
-        end = _parse(e.cleared_at) if e.cleared_at else now
-        total += max(0.0, (end - _parse(e.occurred_at)).total_seconds())
+        end = parse_ts(e.cleared_at) if e.cleared_at else now
+        total += max(0.0, (end - parse_ts(e.occurred_at)).total_seconds())
     return int(total)
 
 
@@ -191,7 +179,7 @@ def _investigate_one(
 
     gap = False  # CNC を読めなかった時間をはさんでいる
     if events is not None:
-        same = sorted((e for e in events if e.code == alarm.code), key=lambda e: e.occurred_at, reverse=True)
+        same = sorted((e for e in events if e.code == alarm.code), key=_at, reverse=True)
         occurrences = [e for e in same if not e.continued]  # 続き（continued）は新しい発生として数えない
         if active:
             current = next((e for e in same if e.active and _axis_key(e) == _axis_key(alarm)), None)
@@ -204,7 +192,7 @@ def _investigate_one(
             first = chain[-1]
             inv.occurred_at = first.occurred_at
             inv.duration_seconds = observed_seconds(chain, now)
-            previous = [e for e in occurrences if e.occurred_at < first.occurred_at]
+            previous = [e for e in occurrences if _at(e) < _at(first)]
             inv.previous_at = previous[0].occurred_at if previous else None
             unrecorded = int(first.continued)
         else:
@@ -212,7 +200,7 @@ def _investigate_one(
             unrecorded = int(active)
         day_ago = now - timedelta(hours=24)
         inv.count_7d = len(occurrences) + unrecorded
-        inv.count_24h = sum(1 for e in occurrences if _parse(e.occurred_at) >= day_ago) + unrecorded
+        inv.count_24h = sum(1 for e in occurrences if parse_ts(e.occurred_at) >= day_ago) + unrecorded
 
     if alarm.guide and alarm.guide.signals:
         inv.signals = _read_signals(collector, alarm.guide.signals)
@@ -261,18 +249,18 @@ def investigate_alarms(collector: CncCollector, code: str = "", now: datetime | 
     since = now - timedelta(days=INVESTIGATE_DAYS)
     events: list[AlarmEvent] | None
     try:
-        events = [e for e in collector.read_alarm_history(_iso(since), HISTORY_LIMIT) if _parse(e.occurred_at) >= since]
+        events = [e for e in collector.read_alarm_history(iso(since), HISTORY_LIMIT) if parse_ts(e.occurred_at) >= since]
     except CncError as e:
         events = None
         notes.append(f"履歴を読めないため、過去の発生状況は調べていません: {e}")
     try:
-        stats, _ = collector.read_spindle_history(_iso(now - timedelta(minutes=SPINDLE_LOOKBACK_MIN)), None, 1)
+        stats, _ = collector.read_spindle_history(iso(now - timedelta(minutes=SPINDLE_LOOKBACK_MIN)), None, 1)
     except CncError:
         stats = None
 
     targets: list[tuple[Alarm, bool]] = [(a, True) for a in current if not code or a.code == code]
     if code and not targets and events:
-        past = sorted((e for e in events if e.code == code), key=lambda e: e.occurred_at, reverse=True)
+        past = sorted((e for e in events if e.code == code), key=_at, reverse=True)
         if past:
             targets = [(Alarm(**past[0].model_dump(exclude={"occurred_at", "cleared_at", "active", "guide"})), False)]
             notes.append(f"{code} は今は発生していません。直近 {INVESTIGATE_DAYS} 日間の最後の発生を調べました。")
@@ -290,7 +278,7 @@ def investigate_alarms(collector: CncCollector, code: str = "", now: datetime | 
 
     result = InvestigationResult(
         source=source,
-        investigated_at=_iso(now),
+        investigated_at=iso(now),
         count=len(investigations),
         investigations=investigations,
         spindles=spindles,
@@ -368,12 +356,12 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
     notes: list[str] = []
 
     current = [_with_guide(a) for a in collector.read_alarms()]
-    raw_events = collector.read_alarm_history(_iso(start), HISTORY_LIMIT)
-    stats, _ = collector.read_spindle_history(_iso(start), None, 1)
+    raw_events = collector.read_alarm_history(iso(start), HISTORY_LIMIT)
+    stats, _ = collector.read_spindle_history(iso(start), None, 1)
     source = collector.source
     if len(raw_events) >= HISTORY_LIMIT:
         notes.append(f"アラームの記録が {HISTORY_LIMIT} 件を超えたため、古いものは集計に入っていません。")
-    gaps = sum(1 for e in raw_events if e.interrupted and e.cleared_at and _parse(e.cleared_at) >= start)
+    gaps = sum(1 for e in raw_events if e.interrupted and e.cleared_at and parse_ts(e.cleared_at) >= start)
     if gaps:
         notes.append(
             "期間中に CNC を読めなかった時間があります。その間アラームが続いていたかは分からないため、"
@@ -383,8 +371,8 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
     # 期間と重なる記録だけ使い、期間外の部分は切り捨てる
     spans: list[tuple[AlarmEvent, datetime, datetime]] = []
     for e in raw_events:
-        occurred = _parse(e.occurred_at)
-        end = _parse(e.cleared_at) if e.cleared_at else now
+        occurred = parse_ts(e.occurred_at)
+        end = parse_ts(e.cleared_at) if e.cleared_at else now
         if occurred < now and end >= start:
             spans.append((e, max(occurred, start), min(end, now)))
 
@@ -397,10 +385,10 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
                 code=e.code, message=e.message, title=guide.title if guide else None,
                 count=0, total_seconds=0, last_at=e.occurred_at, active=False,
             )
-        if _parse(e.occurred_at) >= start and not e.continued:
+        if parse_ts(e.occurred_at) >= start and not e.continued:
             item.count += 1
         item.total_seconds += int((t - s).total_seconds())
-        item.last_at = max(item.last_at, e.occurred_at)
+        item.last_at = max(item.last_at, e.occurred_at, key=parse_ts)
         item.active = item.active or e.active
     alarms = sorted(by_code.values(), key=lambda x: (-x.count, -x.total_seconds, x.code))
     occurrences = sum(a.count for a in alarms)
@@ -452,8 +440,6 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
         highlights.append("期間中の主軸回転数の記録がありません（収集ツールが止まっていた可能性があります）。")
 
     # 傾向（過去 7 日間との比較）。読めなくても日報は作る
-    from src.cnc.trends import detect_trends  # trends が analysis を使うため、ここで読み込む
-
     try:
         trends = detect_trends(collector, hours, now=now).findings
     except CncError as e:
@@ -467,8 +453,8 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
 
     report = ShiftReport(
         source=source,
-        period_start=_iso(start),
-        period_end=_iso(now),
+        period_start=iso(start),
+        period_end=iso(now),
         alarm_occurrences=occurrences,
         alarm_seconds=alarm_seconds,
         active_alarms=current,

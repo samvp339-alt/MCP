@@ -5,6 +5,8 @@ CNC データ収集ツール（cnc_collector）を一定間隔で確認し、
 
 - 新しいアラームが出たら、自動調査（src/cnc/analysis.py）の報告文を送る
 - NOTIFY_REPORT_TIMES の時刻に、前回の時刻からの引き継ぎ・日報を送る
+- NOTIFY_DOWN_AFTER 秒続けて収集ツール（または CNC）を読めなければ「監視停止」、読めるようになったら「監視再開」を送る
+  （「通知が来ない＝異常なし」と誤解されないようにするため）
 
 送り先はファイル（NOTIFY_DIR に Markdown で保存）と Webhook（Teams / Slack など）。
 LLM は使わないので、工場の外にデータを出さずに使える（Webhook を設定しなければ外部へ送らない）。
@@ -29,7 +31,8 @@ from typing import Protocol
 from urllib.request import Request, urlopen
 
 from config.settings import settings
-from src.cnc.analysis import investigate_alarms, make_shift_report, now_local, render_investigation
+from src.cnc.analysis import investigate_alarms, make_shift_report, render_investigation
+from src.cnc.common import fmt_duration, fmt_time, iso, now_local
 from src.cnc.collector import CncCollector, CncError, create_collector
 from src.utils.logger import get_logger
 
@@ -182,6 +185,7 @@ class Notifier:
         cooldown: float = 300,
         notify_existing: bool = False,
         clock: Callable[[], datetime] = now_local,
+        down_after: float = 300,
     ) -> None:
         self.collector = collector
         self.sinks = sinks
@@ -194,6 +198,9 @@ class Notifier:
         self._next_report = next_report_at(self.report_times, clock())
         self._failing: str | None = None  # 収集ツールを読めない間のエラー（ログを 1 回だけ出す）
         self._unexpected: dict[str, str] = {}  # 確認ごとの想定外のエラー（ログを 1 回だけ出す）
+        self.down_after = down_after
+        self._down_since: datetime | None = None  # 読めなくなった時刻
+        self._down_notified = False  # 監視停止を通知したか
 
     # --- 送信 -----------------------------------------------------------------
 
@@ -216,6 +223,42 @@ class Notifier:
 
     # --- アラーム -------------------------------------------------------------
 
+    # --- 監視の停止・再開 -----------------------------------------------------
+
+    def _track_down(self, now: datetime, error: CncError) -> None:
+        if self._down_since is None:
+            self._down_since = now
+        if self._down_notified or self.down_after <= 0:
+            return
+        if now - self._down_since < timedelta(seconds=self.down_after):
+            return
+        title = "[監視停止] CNC の状態を確認できません"
+        body = "\n".join([
+            f"# {title}",
+            "",
+            f"- {fmt_time(iso(self._down_since))} から、収集ツールまたは CNC を読めていません。",
+            "- この間、アラームの通知と日報の集計はできません。",
+            f"- エラー: {error}",
+            "",
+            "収集ツールが起動しているか、CNC の電源・LAN ケーブル・通信設定を確認してください。",
+        ])
+        self.send("monitor_down", title, body, now)
+        self._down_notified = True
+
+    def _track_up(self, now: datetime) -> None:
+        if self._down_notified and self._down_since is not None:
+            seconds = int((now - self._down_since).total_seconds())
+            title = "[監視再開] CNC の状態を確認できるようになりました"
+            body = "\n".join([
+                f"# {title}",
+                "",
+                f"- 読めなかった時間: {fmt_time(iso(self._down_since))} 〜 {fmt_time(iso(now))}（{fmt_duration(seconds)}）",
+                "- この間に出て消えたアラームは記録されていません。",
+            ])
+            self.send("monitor_up", title, body, now)
+        self._down_since = None
+        self._down_notified = False
+
     def _cooled_down(self, code: str, now: datetime) -> bool:
         last = self._last_sent.get(code)
         return last is None or now - last >= timedelta(seconds=self.cooldown)
@@ -227,8 +270,10 @@ class Notifier:
             alarms = self.collector.read_alarms()
         except CncError as e:
             self._cnc_failed("アラームの確認", e)
+            self._track_down(now, e)
             return False
         self._cnc_ok()
+        self._track_up(now)
 
         keys = {(a.code, a.axis or "") for a in alarms}
         if self._known is None:  # 起動直後
@@ -346,7 +391,10 @@ def main(argv: list[str] | None = None) -> None:
         logger.warning("送り先がありません（NOTIFY_DIR か NOTIFY_WEBHOOK_URL を設定してください）")
     collector = create_collector()
     report_times = parse_report_times(settings.notify_report_times)
-    notifier = Notifier(collector, sinks, report_times, settings.notify_cooldown, args.notify_existing)
+    notifier = Notifier(
+        collector, sinks, report_times, settings.notify_cooldown, args.notify_existing,
+        down_after=settings.notify_down_after,
+    )
 
     if args.report_now:
         raise SystemExit(0 if notifier.send_report(args.hours) else 1)

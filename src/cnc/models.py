@@ -81,6 +81,14 @@ class AlarmEvent(Alarm):
     continued: bool = Field(default=False, description="CNC を読めなかった時間の前から続いていた（新しい発生ではない）")
 
 
+class AlarmCount(BaseModel):
+    """期間中のアラームのコードごとの発生回数（収集ツールが SQL で数える）。"""
+
+    code: str = Field(description="アラームコード")
+    message: str = Field(description="メッセージ")
+    count: int = Field(description="発生回数（CNC を読めなかった時間をはさんだ続きは数えない）")
+
+
 class AlarmHistoryResult(BaseModel):
     """アラーム履歴の結果。"""
 

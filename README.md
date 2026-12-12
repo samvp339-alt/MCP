@@ -14,12 +14,17 @@ FANUC CNC（CNC GUIDE / 実機）のアラーム・主軸回転数・PMC を読�
 ├── src/
 │   ├── server.py        # MCP サーバのメインファイル（instructions = ツールの使い分けガイド）
 │   ├── prompts.py       # 調査手順の Prompt
-│   ├── notifier.py      # 通知プロセス（アラーム発生時の自動調査・引き継ぎ/日報の定時送信）
+│   ├── notifier.py      # 通知プロセス（アラーム発生時の自動調査・引き継ぎ/日報の定時送信・監視停止の通知）
+│   ├── http_auth.py     # streamable-http で動かすときの Bearer トークン認証
 │   ├── tools/
-│   │   ├── __init__.py  # register_tools()（表示名・読み取り専用の注釈を付けて登録）
-│   │   └── cnc.py       # CNC ツール（cnc_read_* / cnc_find_pmc_signal）
+│   │   ├── __init__.py  # register_tools()（ALL_TOOLS を、表示名・読み取り専用の注釈を付けて登録）
+│   │   ├── runtime.py   # 収集処理の呼び出し・排他制御・エラー変換（ツールではない）
+│   │   ├── cnc.py       # 現在の値・履歴・PMC 信号名の参照（cnc_read_* / cnc_find_pmc_signal）
+│   │   ├── summary.py   # 自動調査・引き継ぎ/日報・傾向（cnc_investigate_alarms / cnc_shift_report / cnc_detect_trends）
+│   │   └── education.py # 新人の教育（cnc_explain_alarm / cnc_training_quiz）
 │   ├── cnc/             # 収集ツールとの接続部（HttpCollector / FakeCollector）、参照データ（CSV）、
-│   │                    # 自動調査・引き継ぎ/日報（analysis.py）、傾向の検出（trends.py）、新人の教育（training.py）
+│   │                    # 自動調査・引き継ぎ/日報（analysis.py）、傾向の検出（trends.py）、新人の教育（training.py）、
+│   │                    # 時刻の扱いと共通の定数（common.py）
 │   └── utils/
 │       └── logger.py    # ロギング設定（stderr 出力）
 ├── cnc_collector/       # CNC データ収集ツール（別プロセス・32bit Python。履歴の SQLite 記録も担当）
@@ -182,6 +187,7 @@ Copilot Chat では `/` から選べます。
 
 - アラームは発生と解除を 1 行で記録します。記録間隔より短いアラームは残らないことがあります。
 - CNC を読めない間（電源断・通信断・収集ツールの停止）は、アラームが続いているか分かりません。そのため、発生中のアラームは最後に読めた時刻で区切ります（`interrupted`）。読めるようになってもまだ出ていれば、新しい発生ではなく続き（`continued`）として記録します。読めなかった時間は発生時間に入らず、発生回数も増えません。
+- 時刻は UTC で保存し、API ではこの PC のローカル時刻で返します。夏時間やタイムゾーンを変えても、時刻の順序は崩れません。以前の版（ローカル時刻で保存）の DB は、開いたときに 1 回だけ変換します。
 - 既定で 30 日を過ぎたデータを削除します（発生中のアラームは消しません）。
 - DB ファイルは `.gitignore` で除外しています。
 
@@ -192,7 +198,8 @@ MCP サーバは質問されたときにしか動かないため、自動で知�
 
 - **新しいアラームが出たとき**: 自動調査の報告文。内容は `cnc_investigate_alarms` と同じで、解説、直近 24 時間 / 7 日の発生回数、前回の発生、`signals` 列の PMC 信号の ON / OFF、主軸の様子です。
   起動時にすでに出ていたアラームは通知しません（`--notify-existing` で通知します）。同じコードは `NOTIFY_COOLDOWN`（既定 300 秒）の間、再通知しません。
-- **`NOTIFY_REPORT_TIMES` の時刻**: 前の時刻からの引き継ぎ・日報（過去 7 日間と比べた傾向を含む）。たとえば `08:00,20:00` なら、08:00 に 20:00 からの 12 時間分を送ります。時刻が 1 つなら 24 時間分です。
+- **`NOTIFY_REPORT_TIMES` の時刻**: 前の時刻からの引き継ぎ・日報（過去 7 日間と比べた傾向を含む）。
+- **監視の停止・再開**: 収集ツールまたは CNC を `NOTIFY_DOWN_AFTER`（既定 300 秒、0 で無効）続けて読めなければ「監視停止」、読めるようになったら「監視再開」を送ります。「通知が来ない＝異常なし」と誤解されないようにするためです。通知プロセス自体が止まった場合は知らせられないので、Windows サービスの回復設定などで再起動してください。たとえば `08:00,20:00` なら、08:00 に 20:00 からの 12 時間分を送ります。時刻が 1 つなら 24 時間分です。
 
 想定外のエラーが出ても常駐は止まりません（ログに残して次の確認で再試行します）。
 自動調査に失敗した場合も、アラームのコードとメッセージだけは通知します。
@@ -250,20 +257,34 @@ FOCAS2 の DLL は FANUC の配布物なのでリポジトリには含めませ�
 | `GET /spindles` | 主軸の実回転数 |
 | `GET /pmc?type=R&start=100&data_type=byte&count=1` | PMC の値 |
 | `GET /history/alarms?since=<ISO8601>&limit=50` | アラームの発生・解除の履歴 |
+| `GET /history/alarm_counts?since=<ISO8601>&until=<ISO8601>` | アラームのコードごとの発生回数（SQL で数えるので件数の上限なし。`until` は省略可） |
 | `GET /history/spindles?since=<ISO8601>&until=<ISO8601>&name=S1&limit=120` | 主軸回転数の統計と最近の記録（`until` は省略可） |
 
-エラー時は `{"error": {"code": "...", "message": "..."}}`（400 入力エラー / 502 CNC 読み取りエラー / 503 履歴が無効 / 500 想定外）。
+エラー時は `{"error": {"code": "...", "message": "..."}}`（400 入力エラー / 401 認証エラー / 404 不明なパス / 502 CNC 読み取りエラー / 503 履歴が無効 / 500 想定外）。
+
+### 認証（工場のネットワークに出すとき）
+
+既定では、収集ツールも MCP サーバもこの PC の中（127.0.0.1）でしか待ち受けないので、認証は不要です。
+ほかの PC からつなぐ構成にするときは、トークンを設定してください。ローカル以外で待ち受けるのにトークンがない場合は、起動しません。
+
+| 対象 | 待ち受け | トークン | クライアント側 |
+|---|---|---|---|
+| 収集ツール | `--host` / `COLLECTOR_HOST` | `--token` / `COLLECTOR_TOKEN` | MCP サーバ・通知プロセスの `.env` に同じ `COLLECTOR_TOKEN` |
+| MCP サーバ（`MCP_TRANSPORT=streamable-http`） | `MCP_HTTP_HOST` / `MCP_HTTP_PORT`（既定 127.0.0.1:8000） | `MCP_AUTH_TOKEN` | `Authorization: Bearer <トークン>` ヘッダー（VS Code なら `.vscode/mcp.json` の `headers`） |
+
+- トークンは推測されにくい長い文字列にしてください（例: `python -c "import secrets; print(secrets.token_urlsafe(32))"`）。
+- 通信は暗号化されません（HTTP）。社外のネットワークを通す場合は、VPN やリバースプロキシで HTTPS にしてください。
 
 ### 設定
 
-MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`、`ALARM_GUIDE_PATH`、`PMC_SIGNALS_PATH`、`ALARM_TYPES_PATH`
-通知プロセス（`.env`）: `NOTIFY_POLL_INTERVAL`、`NOTIFY_COOLDOWN`、`NOTIFY_DIR`、`NOTIFY_WEBHOOK_URL`、`NOTIFY_WEBHOOK_FORMAT`、`NOTIFY_REPORT_TIMES`
-収集ツール側（環境変数またはオプション）: `COLLECTOR_PORT`、`COLLECTOR_BACKEND`、`FOCAS_DLL_PATH`、`CNC_HOST`、`CNC_PORT`、`CNC_TIMEOUT`、`COLLECTOR_DB`、`COLLECTOR_RECORD_INTERVAL`、`COLLECTOR_RETENTION_DAYS`
+MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`、`COLLECTOR_TOKEN`、`ALARM_GUIDE_PATH`、`PMC_SIGNALS_PATH`、`ALARM_TYPES_PATH`、`MCP_HTTP_HOST`、`MCP_HTTP_PORT`、`MCP_AUTH_TOKEN`
+通知プロセス（`.env`）: `NOTIFY_POLL_INTERVAL`、`NOTIFY_COOLDOWN`、`NOTIFY_DOWN_AFTER`、`NOTIFY_DIR`、`NOTIFY_WEBHOOK_URL`、`NOTIFY_WEBHOOK_FORMAT`、`NOTIFY_REPORT_TIMES`
+収集ツール側（環境変数またはオプション）: `COLLECTOR_HOST`、`COLLECTOR_TOKEN`、`COLLECTOR_PORT`、`COLLECTOR_BACKEND`、`FOCAS_DLL_PATH`、`CNC_HOST`、`CNC_PORT`、`CNC_TIMEOUT`、`COLLECTOR_DB`、`COLLECTOR_RECORD_INTERVAL`、`COLLECTOR_RETENTION_DAYS`
 
 ## ツールの追加
 
-1. `src/tools/cnc.py`（または新しいモジュール）に関数を書く。ツール名は関数名になるので `cnc_` で始める
-2. `ToolSpec(関数, "表示名")` を `CNC_TOOLS` に加える
+1. 用途に合うモジュール（`src/tools/cnc.py` / `summary.py` / `education.py`、または新しいモジュール）に関数を書く。ツール名は関数名になるので `cnc_` で始める。収集処理は `runtime.run_cnc()` で呼ぶ
+2. `ToolSpec(関数, "表示名")` をそのモジュールの `*_TOOLS` に加える（新しいモジュールなら `src/tools/__init__.py` の `ALL_TOOLS` にも加える）
 3. `src/server.py` の `INSTRUCTIONS`（ツールの使い分け・できないこと）を更新する
 4. 必要なら `src/prompts.py` の調査手順と、`docs/tool_selection_eval.md` の評価用の質問を更新する
 

@@ -7,6 +7,7 @@
 from mcp.server.mcpserver import MCPServer
 
 from config.settings import settings
+from src.http_auth import check_http_settings, protect
 from src.prompts import register_prompts
 from src.tools import register_tools
 from src.utils.logger import get_logger
@@ -56,8 +57,27 @@ register_tools(mcp)
 register_prompts(mcp)
 
 
+def create_http_app():
+    """streamable-http 用の ASGI アプリ（MCP_AUTH_TOKEN があればトークン認証付き）。"""
+    check_http_settings(settings.mcp_http_host, settings.mcp_auth_token)
+    app = mcp.streamable_http_app(host=settings.mcp_http_host)
+    return protect(app, settings.mcp_auth_token)
+
+
 def main() -> None:
     logger.info("Starting %s (%s)", settings.server_name, settings.transport)
+    if settings.transport == "streamable-http":
+        import uvicorn
+
+        try:
+            app = create_http_app()
+        except ValueError as e:
+            logger.error("%s", e)
+            raise SystemExit(2) from e
+        auth = "トークン認証あり" if settings.mcp_auth_token else "認証なし（ローカルのみ）"
+        logger.info("listening on http://%s:%d/mcp（%s）", settings.mcp_http_host, settings.mcp_http_port, auth)
+        uvicorn.run(app, host=settings.mcp_http_host, port=settings.mcp_http_port, log_level=settings.log_level.lower())
+        return
     mcp.run(transport=settings.transport)
 
 

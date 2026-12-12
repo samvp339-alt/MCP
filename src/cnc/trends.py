@@ -14,12 +14,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from src.cnc.analysis import DISCLAIMER, HISTORY_LIMIT, _iso, _parse, fmt_time, now_local
+from src.cnc.common import DISCLAIMER, REPEAT_THRESHOLD, fmt_time, iso, now_local, parse_ts
 from src.cnc.collector import CncCollector
-from src.cnc.models import NOTE_FAKE, AlarmTrend, SpindleStats, SpindleTrend, TrendResult
+from src.cnc.models import NOTE_FAKE, AlarmCount, AlarmTrend, SpindleStats, SpindleTrend, TrendResult
 from src.cnc.reference import get_reference
 
-REPEAT_MIN = 3  # 直近の期間でこの回数以上なら「繰り返し」
+REPEAT_MIN = REPEAT_THRESHOLD  # 直近の期間でこの回数以上なら「繰り返し」
 INCREASE_RATIO = 2.0  # 基準の平均のこの倍以上なら「増加」
 DECREASE_MIN_AVG = 1.0  # 基準の平均がこれ以上で、直近 0 回なら「減少」
 MIN_SAMPLES = 30  # 主軸の比較に必要な記録件数（直近・基準のそれぞれ）
@@ -30,23 +30,13 @@ KIND_ORDER = {"増加": 0, "新規": 1, "繰り返し": 2, "減少": 3}
 
 
 def _alarm_trends(
-    events, start: datetime, base_start: datetime, windows: float, hours: float, days: int, has_baseline: bool
+    recent_counts: list[AlarmCount], base_counts: list[AlarmCount], windows: float, hours: float, days: int,
+    has_baseline: bool,
 ) -> list[AlarmTrend]:
     """has_baseline=False（基準期間の記録がない）なら、繰り返しだけを判定する。"""
-    recent: dict[str, int] = {}
-    base: dict[str, int] = {}
-    messages: dict[str, str] = {}
-    for e in events:
-        if e.continued:  # CNC を読めなかった時間の前からの続きは、新しい発生として数えない
-            continue
-        occurred = _parse(e.occurred_at)
-        if occurred >= start:
-            recent[e.code] = recent.get(e.code, 0) + 1
-        elif occurred >= base_start:
-            base[e.code] = base.get(e.code, 0) + 1
-        else:
-            continue
-        messages.setdefault(e.code, e.message)
+    recent = {c.code: c.count for c in recent_counts}
+    base = {c.code: c.count for c in base_counts}
+    messages = {c.code: c.message for c in [*base_counts, *recent_counts]}  # 直近のメッセージを優先
 
     period = f"直近 {hours:g} 時間"
     trends: list[AlarmTrend] = []
@@ -135,27 +125,27 @@ def detect_trends(
     windows = baseline_days * 24 / hours  # 基準期間が直近の期間の何個分か
     notes: list[str] = []
 
-    events = collector.read_alarm_history(_iso(base_start), HISTORY_LIMIT)
-    recent_stats, _ = collector.read_spindle_history(_iso(start), None, 1)
-    base_stats, _ = collector.read_spindle_history(_iso(base_start), None, 1, until=_iso(start))
+    # 回数は収集ツールが SQL で数える（履歴 API の件数の上限に左右されない）
+    recent_counts = collector.read_alarm_counts(iso(start))
+    base_counts = collector.read_alarm_counts(iso(base_start), until=iso(start))
+    recent_stats, _ = collector.read_spindle_history(iso(start), None, 1)
+    base_stats, _ = collector.read_spindle_history(iso(base_start), None, 1, until=iso(start))
     source = collector.source
-    if len(events) >= HISTORY_LIMIT:
-        notes.append(f"アラームの記録が {HISTORY_LIMIT} 件を超えたため、古いものは比較に入っていません。")
     # 記録がいつからあるかは、一定間隔で記録している主軸の記録で判断する
     has_baseline = bool(base_stats)
     if not has_baseline:
         notes.append(
-            f"基準期間（{fmt_time(_iso(base_start))} 〜 {fmt_time(_iso(start))}）の記録がないため、"
+            f"基準期間（{fmt_time(iso(base_start))} 〜 {fmt_time(iso(start))}）の記録がないため、"
             "過去との比較はしていません（繰り返しだけを見ています）。"
         )
     else:
-        oldest = min(_parse(s.first_at) for s in base_stats)
+        oldest = min(parse_ts(s.first_at) for s in base_stats)
         if oldest > base_start + timedelta(days=1):
             notes.append(
-                f"記録は {fmt_time(_iso(oldest))} からしかないため、基準期間（{baseline_days} 日間）の平均は少なめに出ています。"
+                f"記録は {fmt_time(iso(oldest))} からしかないため、基準期間（{baseline_days} 日間）の平均は少なめに出ています。"
             )
 
-    alarms = _alarm_trends(events, start, base_start, windows, hours, baseline_days, has_baseline)
+    alarms = _alarm_trends(recent_counts, base_counts, windows, hours, baseline_days, has_baseline)
     spindles, skipped = _spindle_trends(recent_stats, base_stats, baseline_days)
     if skipped:
         notes.append(f"{'、'.join(skipped)} は記録が少ないため（{MIN_SAMPLES} 件未満）、主軸の比較をしていません。")
@@ -168,9 +158,9 @@ def detect_trends(
 
     result = TrendResult(
         source=source,
-        period_start=_iso(start),
-        period_end=_iso(now),
-        baseline_start=_iso(base_start),
+        period_start=iso(start),
+        period_end=iso(now),
+        baseline_start=iso(base_start),
         alarms=alarms,
         spindles=spindles,
         findings=findings,

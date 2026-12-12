@@ -103,7 +103,7 @@ async def test_quiz_tool_without_collector(reference_files):
     reference_files(alarms=GUIDES_CSV)
 
     class Down(FakeCollector):
-        def read_alarm_history(self, since, limit):
+        def read_alarm_counts(self, since, until=None):
             raise CncError("接続できません")
 
     cnc.set_collector(Down())

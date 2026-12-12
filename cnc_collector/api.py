@@ -7,12 +7,17 @@
   /pmc?type=R&start=100&data_type=byte&count=1
                                             PMC の値
   /history/alarms?since=<ISO8601>&limit=50  アラームの発生・解除の履歴
+  /history/alarm_counts?since=<ISO8601>&until=<ISO8601>
+                                            アラームのコードごとの発生回数（until は省略可。件数の上限なし）
   /history/spindles?since=<ISO8601>&until=<ISO8601>&name=S1&limit=120
                                             主軸回転数の統計とサンプル（until は省略可）
 
 エラー応答: {"error": {"code": "...", "message": "..."}}
-  400 入力エラー / 404 不明なパス / 502 CNC 読み取りエラー /
+  400 入力エラー / 401 認証エラー / 404 不明なパス / 502 CNC 読み取りエラー /
   503 履歴が無効 / 500 想定外のエラー
+
+認証: トークン（--token / COLLECTOR_TOKEN）を設定すると、すべての要求に
+  Authorization: Bearer <トークン> が必要になる（/health も含む）。
 
 FOCAS のハンドルをスレッド間で共有しないよう、HTTPServer はシングルスレッドで使う。
 履歴の記録も serve_forever() のループ（service_actions）の中、つまり同じスレッドで行う。
@@ -20,6 +25,7 @@ FOCAS のハンドルをスレッド間で共有しないよう、HTTPServer は
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import time
@@ -80,8 +86,17 @@ def _since_param(query: dict, name: str = "since", required: bool = True) -> str
 class CollectorServer(HTTPServer):
     """バックエンドと履歴ストアを持つ HTTP サーバ。待ち時間に履歴を記録する。"""
 
-    def __init__(self, address, backend, history: HistoryStore | None, record_interval: float, retention_days: int):
+    def __init__(
+        self,
+        address,
+        backend,
+        history: HistoryStore | None,
+        record_interval: float,
+        retention_days: int,
+        token: str | None = None,
+    ):
         super().__init__(address, CollectorHandler)
+        self.token = token or None
         self.backend = backend
         self.history = history
         self.record_interval = record_interval
@@ -133,6 +148,9 @@ class CollectorHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 (http.server の命名規則)
         url = urlsplit(self.path)
+        if not self._authorized():
+            self._error(401, "UNAUTHORIZED", "認証トークンが正しくありません")
+            return
         query = parse_qs(url.query)
         routes = {
             "/health": self._health,
@@ -140,6 +158,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
             "/spindles": self._spindles,
             "/pmc": self._pmc,
             "/history/alarms": self._history_alarms,
+            "/history/alarm_counts": self._history_alarm_counts,
             "/history/spindles": self._history_spindles,
         }
         route = routes.get(url.path)
@@ -158,6 +177,13 @@ class CollectorHandler(BaseHTTPRequestHandler):
         except Exception as e:  # 収集ツール自体は落とさない
             logger.exception("unexpected error on %s", url.path)
             self._error(500, "INTERNAL_ERROR", f"{type(e).__name__}: {e}")
+
+    def _authorized(self) -> bool:
+        token = self.server.token
+        if token is None:
+            return True
+        given = (self.headers.get("Authorization") or "").encode("utf-8")
+        return hmac.compare_digest(given, f"Bearer {token}".encode("utf-8"))
 
     @property
     def backend(self):
@@ -215,6 +241,12 @@ class CollectorHandler(BaseHTTPRequestHandler):
             raise BadRequest(f"limit は 1〜{HISTORY_MAX_LIMIT} で指定してください: {limit}")
         return {"source": self.backend.source, "since": since, "events": history.alarm_events(since, limit)}
 
+    def _history_alarm_counts(self, query: dict) -> dict:
+        history = self._require_history()
+        since = _since_param(query)
+        until = _since_param(query, "until", required=False)
+        return {"source": self.backend.source, "since": since, "counts": history.alarm_counts(since, until)}
+
     def _history_spindles(self, query: dict) -> dict:
         history = self._require_history()
         since = _since_param(query)
@@ -249,9 +281,11 @@ def make_server(
     history: HistoryStore | None = None,
     record_interval: float = 0,
     retention_days: int = 0,
+    token: str | None = None,
 ) -> CollectorServer:
     """backend を使う HTTP サーバを作る（port=0 なら空いているポートを使う）。
 
     history を渡すと履歴 API が有効になり、record_interval 秒ごとに記録する（0 なら記録しない）。
+    token を渡すと、すべての要求に Authorization: Bearer <token> が必要になる。
     """
-    return CollectorServer((host, port), backend, history, record_interval, retention_days)
+    return CollectorServer((host, port), backend, history, record_interval, retention_days, token)

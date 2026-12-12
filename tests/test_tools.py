@@ -4,7 +4,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from src.server import INSTRUCTIONS, mcp
-from src.tools.cnc import CNC_TOOLS
+from src.tools import ALL_TOOLS
 
 EXPECTED_TOOLS = {
     "cnc_read_status": "CNC 状態まとめ",
@@ -61,7 +61,7 @@ async def test_descriptions_explain_when_to_use():
 
 
 def test_instructions_mention_every_tool():
-    for spec in CNC_TOOLS:
+    for spec in ALL_TOOLS:
         assert spec.fn.__name__ in INSTRUCTIONS
     assert "fake" in INSTRUCTIONS  # ダミーデータの扱い
     assert "notes" in INSTRUCTIONS

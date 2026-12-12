@@ -23,6 +23,8 @@ from cnc_collector.history import HistoryStore
 
 logger = logging.getLogger("cnc_collector")
 
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
 # 既定の履歴 DB: リポジトリ直下の data/cnc_history.db（起動フォルダに依存しない）
 DEFAULT_DB = str(Path(__file__).resolve().parent.parent / "data" / "cnc_history.db")
 
@@ -59,6 +61,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=int(env("COLLECTOR_RETENTION_DAYS", "30")),
         help="履歴の保存日数。0 で削除しない (COLLECTOR_RETENTION_DAYS)",
     )
+    p.add_argument(
+        "--token",
+        default=env("COLLECTOR_TOKEN", ""),
+        help="認証トークン。設定するとすべての要求に Authorization: Bearer <トークン> が必要。"
+        "ローカル以外で待ち受けるときは必須 (COLLECTOR_TOKEN)",
+    )
     p.add_argument("--log-level", default=env("LOG_LEVEL", "INFO"), help="ログレベル (LOG_LEVEL)")
     return p.parse_args(argv)
 
@@ -71,8 +79,13 @@ def main(argv: list[str] | None = None) -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
-    if args.host not in ("127.0.0.1", "localhost", "::1"):
-        logger.warning("ローカル以外 (%s) で待ち受けます。認証はないので注意してください", args.host)
+    if args.host not in LOCAL_HOSTS:
+        if not args.token:
+            logger.error(
+                "ローカル以外 (%s) で待ち受けるには認証トークンが必要です（--token または COLLECTOR_TOKEN）", args.host
+            )
+            raise SystemExit(2)
+        logger.warning("ローカル以外 (%s) で待ち受けます（トークン認証あり。通信は暗号化されません）", args.host)
 
     if args.backend == "fake":
         backend = FakeBackend()
@@ -82,7 +95,9 @@ def main(argv: list[str] | None = None) -> None:
         backend = FocasBackend(args.dll, args.cnc_host, args.cnc_port, args.cnc_timeout)
 
     history = HistoryStore(args.db) if args.db else None
-    server = make_server(backend, args.host, args.port, history, args.record_interval, args.retention_days)
+    server = make_server(
+        backend, args.host, args.port, history, args.record_interval, args.retention_days, token=args.token or None
+    )
     logger.info("listening on http://%s:%d (%s)", args.host, server.server_port, backend.describe())
     if history:
         logger.info("history: %s (every %ss, keep %d days)", args.db, args.record_interval, args.retention_days)
