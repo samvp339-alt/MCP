@@ -42,6 +42,12 @@ MCP クライアント ─stdio / streamable-http─> MCP サーバ（src/, 64bi
   `FakeCollector` のように似たコードが両側にあるのは意図どおり。
   HTTPServer は**シングルスレッド**で、FOCAS のハンドルも履歴の記録（`service_actions`）も同じスレッドで扱う。
 - **focas.py は実機・CNC GUIDE で未確認**（README の「実機・CNC GUIDE での確認項目」）。動作確認済みとして扱わない。
+  FOCAS の関数を足したら、構造体の大きさのテスト（tests/test_operation.py）と README の確認項目にも足す。
+  機種・オプションで読めないことがある値は、全体をエラーにせず null と `unavailable` で返す（`FocasBackend._optional`）。
+- **複数の機械**: 収集ツールは機械ごとに 1 プロセス（ポートと履歴 DB を分ける）。MCP サーバと通知プロセスは
+  `CNC_MACHINES`（機械名=URL）から機械名 → `CncCollector` を作り（`create_collectors`）、ツールは `machine` 引数で選ぶ
+  （`runtime.get_collector`。1 台だけで名前がなければ機械名は空で、省略できる）。結果と報告文の見出しに機械名を入れる。
+  通知プロセスは機械ごとの `Notifier` を `run_round()` で回し、送れなかった送り先の記録（failed_sinks）を共有する。
 - **src/cnc/** が処理の本体（LLM を使わず決まった手順で集計する）。MCP ツールと通知プロセスの両方から呼ぶ。
   - `collector.py`: `CncCollector` プロトコル。ツールや分析はこれだけに依存する。`HttpCollector` は収集ツールの
     エラーコードを `ERROR_HINTS`（ユーザーに伝える「次にすること」）付きの `CncError` にする
@@ -82,4 +88,5 @@ MCP クライアント ─stdio / streamable-http─> MCP サーバ（src/, 64bi
 - 収集ツールを実際に起動するテストは `collector_service` / `collector_with_history`（FakeBackend・空きポート・
   メモリ上の SQLite。`server.record_once()` で 1 回記録する）を使う。
 - MCP 側だけのテストは `src.tools.runtime.set_collector(FakeCollector())` で収集処理を差し替える。
+  複数の機械は `set_collectors({"1号機": FakeCollector("1号機"), ...})`。終わったら `set_collector(None)` で戻す。
 - 時刻に依存する処理（調査・日報・傾向・通知）は `now=` / `clock=` を渡して固定する。

@@ -20,8 +20,10 @@ from src.cnc.common import (
     fmt_duration,
     fmt_time,
     iso,
+    machine_of,
     normalize_code,
     now_local,
+    on_machine,
     parse_ts,
 )
 from src.cnc.models import (
@@ -310,6 +312,7 @@ def investigate_alarms(collector: CncCollector, code: str = "", now: datetime | 
 
     result = InvestigationResult(
         source=source,
+        machine=machine_of(collector),
         investigated_at=iso(now),
         count=len(investigations),
         investigations=investigations,
@@ -327,9 +330,9 @@ def render_investigation(result: InvestigationResult, title: str | None = None) 
     invs = result.investigations
     if title is None:
         if not invs:
-            title = "アラーム調査: 発生中のアラームはありません"
+            title = f"アラーム調査{on_machine(result.machine)}: 発生中のアラームはありません"
         else:
-            title = alarm_headline("アラーム調査", [i.alarm for i in invs])
+            title = alarm_headline(f"アラーム調査{on_machine(result.machine)}", [i.alarm for i in invs])
     lines = _report_header(title, result.source)
     lines += [f"調査日時: {fmt_time(result.investigated_at)}", ""]
     for inv in invs:
@@ -476,6 +479,7 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
 
     report = ShiftReport(
         source=source,
+        machine=machine_of(collector),
         period_start=iso(start),
         period_end=iso(now),
         alarm_occurrences=occurrences,
@@ -494,7 +498,7 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
 
 def render_shift_report(r: ShiftReport) -> str:
     """集計結果を Markdown の引き継ぎ・日報にする。"""
-    lines = _report_header(f"引き継ぎ・日報（{fmt_time(r.period_start)} 〜 {fmt_time(r.period_end)}）", r.source)
+    lines = _report_header(f"引き継ぎ・日報{on_machine(r.machine)}（{fmt_time(r.period_start)} 〜 {fmt_time(r.period_end)}）", r.source)
     lines += ["## 引き継ぎ事項"] + [f"- {h}" for h in r.highlights] + [""]
 
     if r.active_alarms:

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 SOURCE_DESC = "データの取得元（focas = CNC から取得 / fake = ダミーデータ）"
 NOTES_DESC = "回答するときにユーザーへ伝えるべき補足"
+MACHINE_DESC = "対象の機械名（CNC_MACHINES で登録した名前。機械が 1 台で名前がなければ空）"
 
 # notes に入れる共通の補足
 NOTE_FAKE = "これはダミーデータです（source=fake）。実機の値として扱わず、ダミーであることをユーザーに伝えてください。"
@@ -75,6 +76,7 @@ class AlarmResult(BaseModel):
     """アラーム読み取りの結果。"""
 
     source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
     count: int = Field(description="発生中のアラーム件数")
     alarms: list[Alarm]
     notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
@@ -104,6 +106,7 @@ class AlarmHistoryResult(BaseModel):
     """アラーム履歴の結果。"""
 
     source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
     since: str = Field(description="検索の開始日時（ISO 8601）")
     count: int = Field(description="該当した件数")
     events: list[AlarmEvent] = Field(description="新しい順")
@@ -132,6 +135,7 @@ class SpindleResult(BaseModel):
     """主軸回転数読み取りの結果。"""
 
     source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
     spindles: list[Spindle]
     notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
 
@@ -162,9 +166,93 @@ class SpindleHistoryResult(BaseModel):
     """主軸回転数の履歴の結果。"""
 
     source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
     since: str = Field(description="検索の開始日時（ISO 8601）")
     stats: list[SpindleStats] = Field(description="主軸ごとの統計")
     samples: list[SpindleSample] = Field(description="最近の記録（古い順。件数は上限あり）")
+    notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
+
+
+# ---------------------------------------------------------------------------
+# 運転状態・位置
+# ---------------------------------------------------------------------------
+
+
+class StatusCode(BaseModel):
+    """CNC の状態の値（cnc_statinfo）。"""
+
+    code: int = Field(description="CNC が返した値")
+    name: str = Field(description="CNC の画面に出る略号（例: MEM, STRT, EMG）")
+    label: str = Field(description="意味（例: メモリ運転（自動運転）、自動運転中）")
+
+
+class SpindleLoad(BaseModel):
+    name: str = Field(description="主軸名（S1 など）")
+    load: float = Field(description="主軸の負荷 [%]（負荷メータの値）")
+
+
+class Operation(BaseModel):
+    """運転モード・運転状態・プログラム番号・送り・主軸負荷。"""
+
+    mode: StatusCode = Field(description="運転モード（MEM=自動運転、MDI、EDIT=編集、JOG、HND=ハンドル など）")
+    run: StatusCode = Field(description="運転状態（STRT=自動運転中、HOLD=一時停止、STOP=停止、****=リセット）")
+    motion: StatusCode = Field(description="軸移動中か（MTN=移動中、DWL=ドウェル中）")
+    emergency: StatusCode = Field(description="非常停止の状態（EMG=非常停止中）")
+    alarm: StatusCode = Field(description="アラームの状態（ALM=アラーム発生中、BAT=バッテリ電圧低下 など）")
+    program_number: int | None = Field(default=None, description="実行中のプログラム番号（O 番号。読めなければ null）")
+    main_program_number: int | None = Field(default=None, description="メインプログラム番号（読めなければ null）")
+    feed_rate: int | None = Field(
+        default=None, description="実際の送り速度 [mm/min]（インチ設定なら inch/min。読めなければ null）"
+    )
+    spindle_loads: list[SpindleLoad] | None = Field(default=None, description="主軸ごとの負荷 [%]（読めなければ null）")
+    unavailable: list[str] = Field(
+        default_factory=list, description="この CNC では読めなかった項目（機種・オプションによる）"
+    )
+
+    @property
+    def running(self) -> bool:
+        """自動運転中（STRT）か。"""
+        return self.run.name == "STRT"
+
+    def describe(self) -> str:
+        """「自動運転中（MEM）、O1234 を実行中、送り 1500 mm/min。」のような要約。"""
+        parts = [f"{self.run.label}（{self.mode.name}）"]
+        if self.emergency.name == "EMG":
+            parts.insert(0, "非常停止中")
+        if self.program_number is not None:
+            parts.append(f"O{self.program_number} を実行中" if self.running else f"選択中のプログラム O{self.program_number}")
+        if self.feed_rate is not None and self.running:
+            parts.append(f"送り {self.feed_rate} mm/min")
+        if self.spindle_loads:
+            parts.append("主軸負荷 " + "、".join(f"{s.name} {s.load:g}%" for s in self.spindle_loads))
+        return "、".join(parts) + "。"
+
+
+class AxisPosition(BaseModel):
+    name: str = Field(description="軸名（X, Y, Z など）")
+    absolute: float = Field(description="絶対座標（ワーク座標系）")
+    machine: float = Field(description="機械座標")
+    relative: float = Field(description="相対座標")
+    distance: float = Field(description="残移動量（今のブロックで残っている移動量）")
+    unit: str = Field(description="単位（mm / inch / deg）")
+
+
+class OperationResult(BaseModel):
+    """運転状態の読み取り結果。"""
+
+    source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
+    operation: Operation
+    summary: str = Field(description="運転状態の要約（そのまま回答に使える文）")
+    notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
+
+
+class PositionResult(BaseModel):
+    """各軸の位置の読み取り結果。"""
+
+    source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
+    axes: list[AxisPosition]
     notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
 
 
@@ -177,10 +265,37 @@ class StatusResult(BaseModel):
     """CNC の状態まとめ（アラーム + 主軸回転数）。"""
 
     source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
     summary: str = Field(description="状態の要約（そのまま回答に使える文）")
     alarm_count: int = Field(description="発生中のアラーム件数")
     alarms: list[Alarm]
     spindles: list[Spindle]
+    operation: Operation | None = Field(
+        default=None, description="運転モード・運転状態・プログラム番号・送り・主軸負荷（読めなければ null）"
+    )
+    notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
+
+
+class MachineSummary(BaseModel):
+    """1 台の機械の様子（cnc_list_machines の 1 行）。"""
+
+    machine: str = Field(description=MACHINE_DESC)
+    source: str | None = Field(default=None, description=SOURCE_DESC + "。読めなかったら null")
+    reachable: bool = Field(description="収集ツール・CNC から読めたら true")
+    error: str | None = Field(default=None, description="読めなかった理由と次にすること（読めたら null）")
+    alarm_count: int | None = Field(default=None, description="発生中のアラーム件数（読めなかったら null）")
+    alarms: list[str] = Field(default_factory=list, description="発生中のアラーム（コード メッセージ（軸））")
+    spindles: list[Spindle] = Field(default_factory=list)
+    run: StatusCode | None = Field(default=None, description="運転状態（STRT=自動運転中 など。読めなければ null）")
+    summary: str = Field(description="この機械の様子の要約")
+
+
+class MachineListResult(BaseModel):
+    """登録されているすべての機械の様子。"""
+
+    count: int = Field(description="登録されている機械の台数")
+    machines: list[MachineSummary]
+    summary: str = Field(description="全体の要約（そのまま回答に使える文）")
     notes: list[str] = Field(default_factory=list, description=NOTES_DESC)
 
 
@@ -290,6 +405,7 @@ class PmcResult(BaseModel):
     """PMC 読み取りの結果。"""
 
     source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
     start: str = Field(description="先頭アドレス")
     data_type: PmcDataType
     values: list[PmcValue]
@@ -347,6 +463,7 @@ class InvestigationResult(BaseModel):
     """アラームの自動調査の結果。"""
 
     source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
     investigated_at: str = Field(description="調査した日時")
     count: int = Field(description="調査したアラームの件数")
     investigations: list[AlarmInvestigation]
@@ -387,6 +504,7 @@ class ShiftReport(BaseModel):
     """引き継ぎ・日報の集計結果。"""
 
     source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
     period_start: str = Field(description="集計の開始日時")
     period_end: str = Field(description="集計の終了日時（作成日時）")
     alarm_occurrences: int = Field(description="期間中のアラーム発生回数")
@@ -435,6 +553,7 @@ class TrendResult(BaseModel):
     """繰り返しと傾向の検出結果。"""
 
     source: str = Field(description=SOURCE_DESC)
+    machine: str = Field(default="", description=MACHINE_DESC)
     period_start: str = Field(description="直近の期間の開始日時")
     period_end: str = Field(description="直近の期間の終了日時（作成日時）")
     baseline_start: str = Field(description="基準期間の開始日時（終了は period_start）")

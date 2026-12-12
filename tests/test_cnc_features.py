@@ -32,7 +32,10 @@ async def call(name: str, args: dict | None = None) -> dict:
 async def test_status_summary(fake):
     data = await call("cnc_read_status")
     assert data["alarm_count"] == 2
-    assert data["summary"].startswith("アラームが 2 件発生しています（PS0010 IMPROPER G-CODE、")
+    # 運転状態 → アラーム → 主軸 の順
+    assert data["summary"].startswith("自動運転中（MEM）、O1234 を実行中、送り 1500 mm/min、主軸負荷 S1 35%、S2 0%。")
+    assert "アラームが 2 件発生しています（PS0010 IMPROPER G-CODE、" in data["summary"]
+    assert data["operation"]["run"]["name"] == "STRT"
     assert "S1 1200 min^-1（回転中）" in data["summary"]
     assert "S2 0 min^-1（停止）" in data["summary"]
 
@@ -40,7 +43,7 @@ async def test_status_summary(fake):
 async def test_status_without_alarms(fake):
     fake.alarms = []
     data = await call("cnc_read_status")
-    assert data["summary"].startswith("アラームは発生していません。")
+    assert "。アラームは発生していません。" in data["summary"]
     assert "現在アラームは発生していません。" in data["notes"]
 
 

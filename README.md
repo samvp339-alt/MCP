@@ -114,7 +114,10 @@ Fwlib32.dll は 32bit DLL のため、64bit の MCP サーバからは読み込�
 
 | ツール | 表示名 | 内容 |
 |---|---|---|
-| `cnc_read_status` | CNC 状態まとめ | アラームと主軸回転数をまとめて返す（要約文付き） |
+| `cnc_list_machines` | CNC 機械の一覧と様子 | 登録されているすべての機械の、読めるか・アラーム・運転状態・主軸の様子（機械ごとに並行して読む） |
+| `cnc_read_status` | CNC 状態まとめ | 運転状態・アラーム・主軸回転数をまとめて返す（要約文付き） |
+| `cnc_read_operation` | CNC 運転状態読み取り | 運転モード・運転状態（自動運転中 / 一時停止 / 停止）・非常停止・プログラム番号・実際の送り速度・主軸負荷 |
+| `cnc_read_positions` | CNC 現在位置読み取り | 各軸の絶対・機械・相対座標と残移動量 |
 | `cnc_read_alarms` | CNC アラーム読み取り | 現在発生中のアラーム一覧（解説付き） |
 | `cnc_read_spindle_speed` | CNC 主軸回転数読み取り | 各主軸の実回転数 [min^-1] |
 | `cnc_read_pmc` | CNC PMC 読み取り | PMC アドレスの値と信号名・ON/OFF（例: `address="R100", count=2, data_type="word"`） |
@@ -129,6 +132,39 @@ Fwlib32.dll は 32bit DLL のため、64bit の MCP サーバからは読み込�
 
 結果の `source` が `fake` の場合はダミーデータです。
 結果の `notes` には、回答時にユーザーへ伝えるべき補足（ダミーデータである、アラームがない など）が入ります。
+CNC を読むツールには `machine` 引数（機械名）があります。機械が 1 台だけなら省略できます（下記「複数の機械」）。
+
+`cnc_read_operation` の項目のうち、プログラム番号・送り速度・主軸負荷は、機種やオプションによって読めないことがあります。
+その場合は `null` になり、`unavailable` に項目名が入ります（運転状態そのものが読めなければエラー）。
+オーバライド・送りの指令値（F コード）・プログラムの中身は読めません。運転状態と位置の履歴は記録していません。
+
+### 複数の機械
+
+収集ツールを機械ごとに 1 つ起動し（ポートと履歴 DB を分ける）、MCP サーバと通知プロセスの `.env` の
+`CNC_MACHINES` に「機械名=収集ツールの URL」を並べます。`CNC_MACHINES` が空なら、今までどおり `COLLECTOR_URL` の 1 台だけを見ます。
+
+```powershell
+# 1号機・2号機の収集ツール（32bit Python。CNC の IP・ポート・履歴 DB を分ける）
+uv run --no-project --python cpython-3.12-windows-x86 python -m cnc_collector --backend focas --dll C:\FOCAS2\Fwlib32.dll `
+    --cnc-host 192.168.0.11 --port 8800 --db C:\work\MCP\data\cnc_history_1.db
+uv run --no-project --python cpython-3.12-windows-x86 python -m cnc_collector --backend focas --dll C:\FOCAS2\Fwlib32.dll `
+    --cnc-host 192.168.0.12 --port 8801 --db C:\work\MCP\data\cnc_history_2.db
+```
+
+```ini
+# .env
+CNC_MACHINES=1号機=http://127.0.0.1:8800,2号機=http://127.0.0.1:8801
+```
+
+- 機械名は、全角・半角や大文字・小文字の違いを区別しません（「１号機」でも「1号機」になります）。
+- 機械が複数あるとき、CNC を読むツールは `machine` の指定が必要です。省略するとエラーになり、登録されている機械名と
+  `cnc_list_machines` の案内を返します。サーバの案内（instructions）にも機械名の一覧が入ります。
+- `cnc_training_quiz` は `machine` を省略すると、すべての機械の発生回数を合わせて出題します。
+- 通知プロセスは機械ごとに監視します。件名に機械名が入り（例: `アラーム発生 1号機: PS0010 …`）、保存するファイル名・
+  状態ファイル（`notifier_state_1号機.json`）も機械ごとに分かれます。`--machine 1号機` で 1 台だけを対象にできます。
+- 送り先が止まっているときは、1 回の確認の中で失敗した送り先にはほかの機械の通知を送らず、次の確認で再送します
+  （タイムアウトを待つのは、1 回の確認につき送り先ごとに最大 1 回）。
+- PMC 信号名表（`pmc_signals.csv`）とアラーム解説は、すべての機械で共通です（ラダーが機械ごとに違う場合は今後の課題）。
 
 ### 調査手順の Prompt
 
@@ -277,6 +313,10 @@ FOCAS2 の部分（`cnc_collector/focas.py`）は、まだ実際の CNC GUIDE / 
 | 3 | PMC の byte / word / long（X・Y・R・D）。範囲外のアドレスは `EW_NUMBER` | `/pmc` とラダーの画面が一致する |
 | 4 | CNC GUIDE の停止・LAN ケーブルを抜く → 戻す。を 20 回以上繰り返したあとも接続できる | 通信エラーのあとの `cnc_freelibhndl` がすぐ返り、ハンドルが残らない |
 | 5 | 切断中の 1 回の要求にかかる時間が `COLLECTOR_TIMEOUT` より短い | MCP 側がタイムアウトせず、`EW_SOCKET` の案内が出る |
+| 6 | 運転モード・運転状態・非常停止（`cnc_statinfo`）。MEM / MDI / EDIT / JOG、起動・一時停止・停止・リセット、非常停止ボタン | `/operation` の mode・run・emergency と CNC の画面の表示が一致する（`ODBST` は 30i 系の定義） |
+| 7 | プログラム番号（`cnc_rdprgnum`）。4 桁と 8 桁の O 番号、サブプログラム実行中 | `/operation` の program_number・main_program_number が画面と一致する（`ODBPRO` を long で定義。機種によっては short） |
+| 8 | 送り速度（`cnc_actf`）と主軸負荷（`cnc_rdspmeter`）。主軸が 2 つ以上の機械、負荷メータのない機種 | 画面の送り・負荷メータと一致する。読めない機種では `unavailable` に入り、全体はエラーにならない |
+| 9 | 位置（`cnc_rdposition`）。直線軸・回転軸、インチ設定、軸名の添字 | `/positions` の絶対・機械・相対座標と残移動量、単位が画面と一致する |
 
 `fwlibe1.dll` など Fwlib32.dll が使う DLL は、Fwlib32.dll と同じフォルダに置いてください。
 FOCAS2 の DLL は FANUC の配布物なのでリポジトリには含めません（`.gitignore` で除外）。
@@ -289,6 +329,8 @@ FOCAS2 の DLL は FANUC の配布物なのでリポジトリには含めませ�
 | `GET /alarms` | 現在のアラーム |
 | `GET /spindles` | 主軸の実回転数 |
 | `GET /pmc?type=R&start=100&data_type=byte&count=1` | PMC の値 |
+| `GET /operation` | 運転モード・運転状態・非常停止・プログラム番号・送り速度・主軸負荷（読めない項目は `null` と `unavailable`） |
+| `GET /positions` | 各軸の絶対・機械・相対座標と残移動量 |
 | `GET /history/alarms?since=<ISO8601>&limit=50` | アラームの発生・解除の履歴 |
 | `GET /history/alarm_counts?since=<ISO8601>&until=<ISO8601>` | アラームのコードごとの発生回数（SQL で数えるので件数の上限なし。`until` は省略可） |
 | `GET /history/spindles?since=<ISO8601>&until=<ISO8601>&name=S1&limit=120` | 主軸回転数の統計と最近の記録（`until` は省略可） |
@@ -310,7 +352,7 @@ FOCAS2 の DLL は FANUC の配布物なのでリポジトリには含めませ�
 
 ### 設定
 
-MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`、`COLLECTOR_TOKEN`、`ALARM_GUIDE_PATH`、`PMC_SIGNALS_PATH`、`ALARM_TYPES_PATH`、`MCP_HTTP_HOST`、`MCP_HTTP_PORT`、`MCP_AUTH_TOKEN`
+MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`CNC_MACHINES`、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`、`COLLECTOR_TOKEN`、`ALARM_GUIDE_PATH`、`PMC_SIGNALS_PATH`、`ALARM_TYPES_PATH`、`MCP_HTTP_HOST`、`MCP_HTTP_PORT`、`MCP_AUTH_TOKEN`
 通知プロセス（`.env`）: `NOTIFY_POLL_INTERVAL`、`NOTIFY_COOLDOWN`、`NOTIFY_DOWN_AFTER`、`NOTIFY_DIR`、`NOTIFY_WEBHOOK_URL`、`NOTIFY_WEBHOOK_FORMAT`、`NOTIFY_REPORT_TIMES`、`NOTIFY_STATE_PATH`
 収集ツール側（環境変数またはオプション）: `COLLECTOR_HOST`、`COLLECTOR_TOKEN`、`COLLECTOR_PORT`、`COLLECTOR_BACKEND`、`FOCAS_DLL_PATH`、`CNC_HOST`、`CNC_PORT`、`CNC_TIMEOUT`、`COLLECTOR_DB`、`COLLECTOR_RECORD_INTERVAL`、`COLLECTOR_RETENTION_DAYS`
 

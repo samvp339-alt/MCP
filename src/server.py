@@ -7,6 +7,7 @@
 from mcp.server.mcpserver import MCPServer
 
 from config.settings import settings
+from src.cnc.collector import CncError, parse_machines
 from src.http_auth import check_http_settings, protect
 from src.prompts import register_prompts
 from src.tools import register_tools
@@ -20,6 +21,7 @@ INSTRUCTIONS = """\
 このサーバは FANUC CNC（CNC GUIDE / 実機）の状態を読み取ります。読み取り専用です。
 
 ## ツールの使い分け
+- 機械が複数あるときの全体の様子・どの機械でアラームが出ているか・機械の一覧 → cnc_list_machines
 - 「機械の状態は？」「動いている？」のような漠然とした質問 → cnc_read_status
 - 今のアラーム・エラー・異常の一覧と解説 → cnc_read_alarms
 - アラームの原因を調べてほしい・前にも出たか・関連信号も見てほしい → cnc_investigate_alarms
@@ -27,6 +29,8 @@ INSTRUCTIONS = """\
 - 増えているアラーム・いつもと違う様子・繰り返し・予兆 → cnc_detect_trends
 - アラームの意味・確認手順・注意・連絡先（新人向けの説明。今出ていなくてよい） → cnc_explain_alarm
 - 新人の学習用のアラームのクイズ → cnc_training_quiz（1 問ずつ出し、answer は回答を聞いてから伝える）
+- 自動運転中か・運転モード・実行中のプログラム番号・送り速度・主軸負荷・一時停止や非常停止か → cnc_read_operation
+- 軸の現在位置（絶対・機械・相対座標、残移動量） → cnc_read_positions
 - 今の主軸（スピンドル）の回転・回転数 → cnc_read_spindle_speed
 - 過去のアラーム（昨日・さっき・繰り返し） → cnc_read_alarm_history
 - 過去の主軸回転数・推移・最大や平均 → cnc_read_spindle_history
@@ -43,14 +47,39 @@ INSTRUCTIONS = """\
 
 ## できないこと（ツールを呼ばずに、未対応であると答える）
 - CNC への書き込み（プログラム転送、パラメータ・PMC・マクロ変数の変更、運転操作、アラーム解除）
-- NC プログラム、パラメータ、工具オフセット、送り速度、主軸負荷、現在位置の読み取り
+- NC プログラムの中身、パラメータ、工具オフセット、マクロ変数、オーバライド、送り・回転の指令値（F / S コード）の読み取り
+- 運転状態・位置の過去の推移（履歴は アラームと主軸回転数 だけ）
+- operation の null の項目（その CNC では読めない。推測で答えない）
 - 信号名表に登録されていない信号のアドレス（推測せず、ユーザーに確認する）
 """
+
+
+def machines_section(names: list[str]) -> str:
+    """登録されている機械の案内（機械名がなければ空）。CNC_MACHINES から作る。"""
+    if not names:
+        return ""
+    return f"""
+## 機械
+登録されている機械: {"、".join(names)}
+- CNC を読むツールは machine 引数で機械を指定する（ユーザーの言い方が「1号機」「１号機」のように違ってもよい）。
+- どの機械のことか分からない質問では、機械を推測しない。全体の様子なら cnc_list_machines を使い、
+  1 台の詳しい内容ならユーザーにどの機械か確認する。
+- 回答では、どの機械の結果かを必ず書く（結果の machine）。
+"""
+
+
+def _machine_names() -> list[str]:
+    try:
+        return [name for name, _ in parse_machines(settings.cnc_machines)]
+    except CncError as e:  # 設定の誤りはツールを呼んだときにエラーとして伝える
+        logger.error("%s", e)
+        return []
+
 
 mcp = MCPServer(
     settings.server_name,
     version=settings.version,
-    instructions=INSTRUCTIONS,
+    instructions=INSTRUCTIONS + machines_section(_machine_names()),
 )
 
 register_tools(mcp)

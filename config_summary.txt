@@ -49,6 +49,7 @@ mcp_auth_token    MCP_AUTH_TOKEN     未設定（ローカル以外で待ち受�
 example_api_key   EXAMPLE_API_KEY    未設定（テンプレートの名残。未使用）
 cnc_collector     CNC_COLLECTOR      http   (http = 収集ツールを HTTP で呼ぶ / fake = ダミー)
 collector_url     COLLECTOR_URL      http://127.0.0.1:8800
+cnc_machines      CNC_MACHINES       未設定（複数台: 1号機=http://127.0.0.1:8800,2号機=http://127.0.0.1:8801。空なら COLLECTOR_URL の 1 台）
 collector_timeout COLLECTOR_TIMEOUT  15 [秒]（収集ツールの CNC_TIMEOUT より長くする）
 collector_token   COLLECTOR_TOKEN    未設定（収集ツールにトークンを設定したら同じ値）
 alarm_guide_path  ALARM_GUIDE_PATH   data/alarm_guide.csv（アラーム解説）
@@ -96,8 +97,10 @@ instructions: src/server.py の INSTRUCTIONS。ツール選択のガイドとし
               - 結果の扱い（notes を必ず伝える、source=fake はダミーと明示、
                 guide がないアラームの原因は推測で断定しない、findings は事実として扱い原因と断定しない、
                 エラーの「次にすること」を伝える）
-              - できないこと（書き込み、プログラム・パラメータ・位置などの読み取り）は
-                呼ばずに未対応と答える
+              - できないこと（書き込み、プログラムの中身・パラメータ・工具オフセット・オーバライドの読み取り、
+                運転状態・位置の履歴）は呼ばずに未対応と答える
+              - CNC_MACHINES を設定すると「## 機械」の節（機械名の一覧、machine の指定、
+                どの機械か分からなければ推測しない）を足す
 streamable-http: src/http_auth.py の Bearer トークン認証で包み、uvicorn で起動
                 （MCP_AUTH_TOKEN があればすべての要求に Authorization: Bearer <トークン> が必要）
 
@@ -108,7 +111,13 @@ streamable-http: src/http_auth.py の Bearer トークン認証で包み、uvico
 
   cnc.py（現在の値・履歴・参照）
   ツール名                   表示名 (title)             内容
-  - cnc_read_status          CNC 状態まとめ              アラーム＋主軸回転数＋要約文（summary）
+  ※ CNC を読むツールには machine 引数（機械名。1 台だけなら省略可。全角・半角は区別しない）
+  - cnc_list_machines        CNC 機械の一覧と様子        全機械の 読めるか・アラーム・運転状態・主軸（並行して読む）
+  - cnc_read_status          CNC 状態まとめ              運転状態＋アラーム＋主軸回転数＋要約文（summary）
+                                                         （運転状態が読めなくてもほかは返し、notes に理由）
+  - cnc_read_operation       CNC 運転状態読み取り        運転モード・運転状態・非常停止・プログラム番号・
+                                                         実際の送り速度・主軸負荷（読めない項目は null / unavailable）
+  - cnc_read_positions       CNC 現在位置読み取り        各軸の絶対・機械・相対座標と残移動量
   - cnc_read_alarms          CNC アラーム読み取り        現在のアラーム（guide = 解説付き）
   - cnc_read_spindle_speed   CNC 主軸回転数読み取り      各主軸の実回転数 [min^-1]
   - cnc_read_pmc             CNC PMC 読み取り            PMC の値＋信号名・ビットごとの ON/OFF
@@ -194,7 +203,8 @@ streamable-http: src/http_auth.py の Bearer トークン認証で包み、uvico
 
   - focas.py     Fwlib32.dll の ctypes バインディング（__stdcall / WinDLL）
                  cnc_allclibhndl3 / cnc_freelibhndl / cnc_rdalmmsg2 /
-                 cnc_rdspdlname / cnc_acts2 / pmc_rdpmcrng
+                 cnc_rdspdlname / cnc_acts2 / pmc_rdpmcrng /
+                 cnc_statinfo / cnc_rdprgnum / cnc_actf / cnc_rdspmeter / cnc_rdposition（構造体は 30i 系）
                  ※実 DLL・CNC GUIDE・実機での動作確認は未実施（リリース前に必須）
   - backends.py  FocasBackend（接続ハンドルを再利用。使用中のハンドルで EW_SOCKET/EW_HANDLE なら
                  1 回だけ再接続。接続に失敗したら 5 秒から倍々・最大 30 秒の待ち時間中は
@@ -202,6 +212,7 @@ streamable-http: src/http_auth.py の Bearer トークン認証で包み、uvico
   - api.py       HTTP API（シングルスレッドで 1 件ずつ処理）
                    GET /health, /alarms, /spindles,
                    /pmc?type=R&start=100&data_type=byte&count=1,
+                   /operation（運転状態・プログラム番号・送り・主軸負荷）, /positions（各軸の位置）,
                    /history/alarms?since=..&limit=..,
                    /history/alarm_counts?since=..&until=..（コードごとの回数。件数の上限なし）,
                    /history/spindles?since=..&until=..&name=..&limit=..
@@ -256,7 +267,7 @@ GitHub Copilot / VS Code (.vscode/mcp.json):
   command  : uv
   args     : --directory ${workspaceFolder} run my-mcp-server
   状態     : 作成済み。Copilot からの呼び出しは未確認
-             （確認用の質問リスト: docs/tool_selection_eval.md、45 問）
+             （確認用の質問リスト: docs/tool_selection_eval.md、64 問）
 
 Claude Code (.mcp.json、プロジェクトスコープ):
   サーバ名 : my-mcp-server

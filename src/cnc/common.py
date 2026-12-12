@@ -18,6 +18,16 @@ _CODE_RE = re.compile(r"^([A-Z]+)0*(\d+)$")
 DISCLAIMER = "※ 収集データから自動でまとめた参考情報です。原因の特定と対処は、機械の状態を確認したうえで行ってください。"
 
 
+def machine_of(collector: object) -> str:
+    """収集処理の機械名（1 台だけで名前がなければ空）。"""
+    return getattr(collector, "machine", "") or ""
+
+
+def on_machine(machine: str) -> str:
+    """見出しに付ける機械名（「 1号機」。名前がなければ空）。"""
+    return f" {machine}" if machine else ""
+
+
 def now_local() -> datetime:
     """今のローカル時刻（タイムゾーン付き）。"""
     return datetime.now().astimezone()

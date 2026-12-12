@@ -28,6 +28,9 @@ class Settings:
     collector_url: str = os.getenv("COLLECTOR_URL", "http://127.0.0.1:8800")
     collector_timeout: float = float(os.getenv("COLLECTOR_TIMEOUT", "15"))
     collector_token: str | None = os.getenv("COLLECTOR_TOKEN") or None  # 収集ツールの認証トークン
+    # 複数の機械を見るとき: 「機械名=収集ツールの URL」をカンマ区切り（例: 1号機=http://127.0.0.1:8800,2号機=http://127.0.0.1:8801）
+    # 空なら COLLECTOR_URL の 1 台だけ（機械名なし）
+    cnc_machines: str = os.getenv("CNC_MACHINES", "")
 
     # streamable-http で動かすときの待ち受けと認証（stdio では使わない）
     mcp_http_host: str = os.getenv("MCP_HTTP_HOST", "127.0.0.1")

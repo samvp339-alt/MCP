@@ -102,6 +102,97 @@ class ODBACT2(Structure):
 # IODBPMC のヘッダ部（type_a, type_d, datano_s, datano_e）のサイズ
 PMC_HEADER_SIZE = 8
 
+
+# --- 運転状態・プログラム番号・送り・主軸負荷・位置 ----------------------------
+# 構造体は Series 30i / 31i / 32i / 0i-F 系の定義に合わせている（機種により異なる）。
+# ※実機・CNC GUIDE での確認はまだ（README の確認項目 6〜9）。
+
+
+class ODBST(Structure):
+    """cnc_statinfo の結果（30i 系の定義）。"""
+
+    _fields_ = [
+        ("hdck", c_short),  # 手動ハンドル再トレース
+        ("tmmode", c_short),  # T/M モード
+        ("aut", c_short),  # 運転モード（MDI / MEM / EDIT / JOG など）
+        ("run", c_short),  # 運転状態（リセット / 停止 / ホールド / 起動中）
+        ("motion", c_short),  # 軸移動・ドウェル
+        ("mstb", c_short),  # M・S・T・B 機能の実行中
+        ("emergency", c_short),  # 非常停止
+        ("alarm", c_short),  # アラーム
+        ("edit", c_short),  # 編集状態
+    ]
+
+
+class ODBPRO(Structure):
+    """cnc_rdprgnum の結果（30i 系は 8 桁の O 番号を扱うため long）。"""
+
+    _fields_ = [
+        ("dummy", c_short * 2),
+        ("data", c_long),  # 実行中のプログラム番号
+        ("mdata", c_long),  # メインプログラム番号
+    ]
+
+
+class ODBACT(Structure):
+    """cnc_actf の結果（実際の送り速度）。"""
+
+    _fields_ = [
+        ("dummy", c_short * 2),
+        ("data", c_long),
+    ]
+
+
+class LOADELM(Structure):
+    """主軸の負荷メータ 1 件。値は data / 10^dec。"""
+
+    _fields_ = [
+        ("data", c_long),
+        ("dec", c_short),
+        ("unit", c_short),
+        ("name", c_char),
+        ("suff1", c_char),
+        ("suff2", c_char),
+        ("reserve", c_char),
+    ]
+
+
+class ODBSPLOAD(Structure):
+    """cnc_rdspmeter の結果 1 件（主軸ごと）。"""
+
+    _fields_ = [
+        ("spload", LOADELM),  # 負荷 [%]
+        ("spspeed", LOADELM),  # モータ速度
+    ]
+
+
+class POSELM(Structure):
+    """位置 1 件。値は data / 10^dec。unit: 0=mm, 1=inch, 2=degree。"""
+
+    _fields_ = [
+        ("data", c_long),
+        ("dec", c_short),
+        ("unit", c_short),
+        ("disp", c_short),
+        ("name", c_char),
+        ("suff", c_char),
+    ]
+
+
+class ODBPOS(Structure):
+    """cnc_rdposition の結果 1 件（軸ごと）。"""
+
+    _fields_ = [
+        ("abs", POSELM),  # 絶対座標
+        ("mach", POSELM),  # 機械座標
+        ("rel", POSELM),  # 相対座標
+        ("dist", POSELM),  # 残移動量
+    ]
+
+
+# DLL 側の最大軸数より大きく確保しておく（書き込みはみ出し防止）
+_AXIS_BUF = 32
+
 # ---------------------------------------------------------------------------
 # DLL ラッパ
 # ---------------------------------------------------------------------------
@@ -154,6 +245,21 @@ class Fwlib:
         d.pmc_rdpmcrng.argtypes = [c_ushort, c_short, c_short, c_ushort, c_ushort, c_ushort, c_void_p]
         d.pmc_rdpmcrng.restype = c_short
 
+        d.cnc_statinfo.argtypes = [c_ushort, POINTER(ODBST)]
+        d.cnc_statinfo.restype = c_short
+
+        d.cnc_rdprgnum.argtypes = [c_ushort, POINTER(ODBPRO)]
+        d.cnc_rdprgnum.restype = c_short
+
+        d.cnc_actf.argtypes = [c_ushort, POINTER(ODBACT)]
+        d.cnc_actf.restype = c_short
+
+        d.cnc_rdspmeter.argtypes = [c_ushort, c_short, POINTER(c_short), POINTER(ODBSPLOAD)]
+        d.cnc_rdspmeter.restype = c_short
+
+        d.cnc_rdposition.argtypes = [c_ushort, c_short, POINTER(c_short), POINTER(ODBPOS)]
+        d.cnc_rdposition.restype = c_short
+
     @staticmethod
     def _check(func: str, ret: int) -> None:
         if ret != EW_OK:
@@ -198,6 +304,39 @@ class Fwlib:
         act = ODBACT2()
         self._check("cnc_acts2", self._dll.cnc_acts2(handle, -1, byref(act)))
         return list(act.data)
+
+    # --- 運転状態・プログラム番号・送り・主軸負荷・位置 ----------------------
+
+    def read_status_info(self, handle: int) -> ODBST:
+        st = ODBST()
+        self._check("cnc_statinfo", self._dll.cnc_statinfo(handle, byref(st)))
+        return st
+
+    def read_program_numbers(self, handle: int) -> tuple[int, int]:
+        """(実行中のプログラム番号, メインプログラム番号)。"""
+        pro = ODBPRO()
+        self._check("cnc_rdprgnum", self._dll.cnc_rdprgnum(handle, byref(pro)))
+        return pro.data, pro.mdata
+
+    def read_actual_feed(self, handle: int) -> int:
+        """実際の送り速度（mm/min または inch/min）。"""
+        act = ODBACT()
+        self._check("cnc_actf", self._dll.cnc_actf(handle, byref(act)))
+        return act.data
+
+    def read_spindle_loads(self, handle: int) -> list[LOADELM]:
+        """全主軸の負荷メータ（type=0: 負荷だけ）。"""
+        buf = (ODBSPLOAD * _SPINDLE_BUF)()
+        num = c_short(_SPINDLE_BUF)
+        self._check("cnc_rdspmeter", self._dll.cnc_rdspmeter(handle, 0, byref(num), buf))
+        return [buf[i].spload for i in range(num.value)]
+
+    def read_positions(self, handle: int) -> list[ODBPOS]:
+        """全軸の位置（type=-1: 絶対・機械・相対・残移動量）。"""
+        buf = (ODBPOS * _AXIS_BUF)()
+        num = c_short(_AXIS_BUF)
+        self._check("cnc_rdposition", self._dll.cnc_rdposition(handle, -1, byref(num), buf))
+        return list(buf[: num.value])
 
     # --- PMC ------------------------------------------------------------------
 

@@ -5,12 +5,17 @@ MCP ツールはこの CncCollector プロトコルだけに依存する。
 - HttpCollector: 別プロセスの CNC データ収集ツール（cnc_collector）をローカル HTTP で呼ぶ。
                  Fwlib32.dll（32bit）を使うため、収集ツールは 32bit Python で動かす
 - FakeCollector: 収集ツールなしで MCP 側だけを動作確認するためのダミー
+
+複数の機械を見るときは、機械ごとに収集ツールを 1 つ起動し（ポートと履歴 DB を分ける）、
+CNC_MACHINES で機械名と URL を対応付ける（create_collectors）。
 """
 
 import http.client
 import json
+import re
 import socket
 import threading
+import unicodedata
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Protocol, TypeVar
@@ -23,10 +28,14 @@ from src.cnc.models import (
     Alarm,
     AlarmCount,
     AlarmEvent,
+    AxisPosition,
+    Operation,
     PmcAddress,
     PmcDataType,
+    SpindleLoad,
     SpindleSample,
     SpindleStats,
+    StatusCode,
 )
 
 T = TypeVar("T")
@@ -42,9 +51,11 @@ class CncCollector(Protocol):
     実装は同期（ブロッキング）でよい。複数のスレッドから同時に呼ばれてもよいようにする。
     失敗時は CncError を送出する。
     source は、そのスレッドで直近に読み取ったデータの取得元（fake / focas など）。
+    machine は機械名（CNC_MACHINES で付けた名前。1 台だけで名前がなければ空）。
     """
 
     source: str
+    machine: str
 
     def read_alarms(self) -> list[Alarm]:
         """発生中のアラームを返す。"""
@@ -59,6 +70,14 @@ class CncCollector(Protocol):
 
         data_type が word / long の場合、アドレスは size バイトずつ進む。
         """
+        ...
+
+    def read_operation(self) -> Operation:
+        """運転モード・運転状態・プログラム番号・送り・主軸負荷を返す。"""
+        ...
+
+    def read_positions(self) -> list[AxisPosition]:
+        """各軸の位置（絶対・機械・相対・残移動量）を返す。"""
         ...
 
     def read_alarm_history(self, since: str, limit: int) -> list[AlarmEvent]:
@@ -101,11 +120,14 @@ class HttpCollector:
     source（取得元）はスレッドごとに持つので、ほかのスレッドの応答で書き換わらない。
     """
 
-    def __init__(self, base_url: str, timeout: float, token: str | None = None) -> None:
+    def __init__(self, base_url: str, timeout: float, token: str | None = None, machine: str = "") -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.machine = machine
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._local = threading.local()
+        # エラーメッセージに出す接続先（複数台のときは機械名も）
+        self._where = f"{machine}: {self.base_url}" if machine else self.base_url
 
     @property
     def source(self) -> str:
@@ -115,7 +137,7 @@ class HttpCollector:
     def _timeout_message(self) -> str:
         return (
             f"CNC データ収集ツールの応答がタイムアウトしました（{self.timeout} 秒）。"
-            f"収集ツール（{self.base_url}）が起動しているか、CNC との通信状態を確認してください"
+            f"収集ツール（{self._where}）が起動しているか、CNC との通信状態を確認してください"
         )
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -131,7 +153,7 @@ class HttpCollector:
             if isinstance(e.reason, (TimeoutError, socket.timeout)):
                 raise CncError(self._timeout_message()) from e
             raise CncError(
-                f"CNC データ収集ツールに接続できません（{self.base_url}）。"
+                f"CNC データ収集ツールに接続できません（{self._where}）。"
                 f"収集ツール（python -m cnc_collector）を起動するようユーザーに依頼してください: {e.reason}"
             ) from e
         except TimeoutError as e:
@@ -139,7 +161,7 @@ class HttpCollector:
         except json.JSONDecodeError as e:
             raise CncError("CNC データ収集ツールの応答が JSON ではありません") from e
         except (OSError, http.client.HTTPException) as e:  # 応答の途中で切断された など
-            raise CncError(f"CNC データ収集ツールとの通信が途中で切れました（{self.base_url}）: {e}") from e
+            raise CncError(f"CNC データ収集ツールとの通信が途中で切れました（{self._where}）: {e}") from e
 
         if not isinstance(body, dict):
             raise CncError("CNC データ収集ツールの応答の形式が想定と違います。" + ERROR_HINTS["NOT_FOUND"])
@@ -180,6 +202,14 @@ class HttpCollector:
         body = self._get("/pmc", params)
         return self._parse("/pmc", lambda: [int(v) for v in body["values"]])
 
+    def read_operation(self) -> Operation:
+        body = self._get("/operation")
+        return self._parse("/operation", lambda: Operation(**body["operation"]))
+
+    def read_positions(self) -> list[AxisPosition]:
+        body = self._get("/positions")
+        return self._parse("/positions", lambda: [AxisPosition(**a) for a in body["axes"]])
+
     def read_alarm_history(self, since: str, limit: int) -> list[AlarmEvent]:
         body = self._get("/history/alarms", {"since": since, "limit": limit})
         return self._parse(
@@ -210,7 +240,8 @@ class FakeCollector:
 
     source = "fake"
 
-    def __init__(self) -> None:
+    def __init__(self, machine: str = "") -> None:
+        self.machine = machine
         # テストや動作確認で書き換えられるように属性で持つ
         self.alarms: list[Alarm] = [
             Alarm(type="PS", number=10, code="PS0010", message="IMPROPER G-CODE"),
@@ -235,12 +266,34 @@ class FakeCollector:
             SpindleSample(recorded_at="2026-11-30T09:00:10+09:00", name="S1", actual_rpm=1200),
             SpindleSample(recorded_at="2026-11-30T09:00:20+09:00", name="S1", actual_rpm=1200),
         ]
+        self.operation = Operation(
+            mode=StatusCode(code=1, name="MEM", label="メモリ運転（自動運転）"),
+            run=StatusCode(code=3, name="STRT", label="自動運転中"),
+            motion=StatusCode(code=1, name="MTN", label="軸移動中"),
+            emergency=StatusCode(code=0, name="----", label="非常停止ではない"),
+            alarm=StatusCode(code=1, name="ALM", label="アラーム発生中"),
+            program_number=1234,
+            main_program_number=1000,
+            feed_rate=1500,
+            spindle_loads=[SpindleLoad(name="S1", load=35.0), SpindleLoad(name="S2", load=0.0)],
+        )
+        self.positions: list[AxisPosition] = [
+            AxisPosition(name="X", absolute=120.5, machine=-230.0, relative=120.5, distance=0.0, unit="mm"),
+            AxisPosition(name="Y", absolute=45.25, machine=-154.75, relative=45.25, distance=10.0, unit="mm"),
+            AxisPosition(name="Z", absolute=-12.0, machine=-312.0, relative=-12.0, distance=0.0, unit="mm"),
+        ]
 
     def read_alarms(self) -> list[Alarm]:
         return [a.model_copy() for a in self.alarms]
 
     def read_spindle_speeds(self) -> list[tuple[str, int]]:
         return list(self.spindles)
+
+    def read_operation(self) -> Operation:
+        return self.operation.model_copy(deep=True)
+
+    def read_positions(self) -> list[AxisPosition]:
+        return [p.model_copy() for p in self.positions]
 
     def read_pmc(self, start: PmcAddress, data_type: PmcDataType, count: int) -> list[int]:
         size = data_type.size
@@ -281,11 +334,48 @@ class FakeCollector:
         return stats, samples
 
 
-def create_collector() -> CncCollector:
-    """設定（CNC_COLLECTOR）に応じた収集処理を生成する。"""
+def parse_machines(text: str) -> list[tuple[str, str]]:
+    """CNC_MACHINES（「機械名=URL」をカンマか改行で区切ったもの）を [(機械名, URL)] にする。"""
+    machines: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,\n]+", text):
+        part = part.strip()
+        if not part:
+            continue
+        name, sep, url = part.partition("=")
+        name, url = name.strip(), url.strip()
+        if not sep or not name or not url:
+            raise CncError(f"CNC_MACHINES の書き方が不正です: {part!r}（例: 1号機=http://127.0.0.1:8800,2号機=http://127.0.0.1:8801）")
+        key = normalize_machine(name)
+        if key in seen:
+            raise CncError(f"CNC_MACHINES に同じ機械名が 2 回あります: {name}")
+        seen.add(key)
+        machines.append((name, url))
+    return machines
+
+
+def normalize_machine(name: str) -> str:
+    """機械名を比べるための形（全角・半角、大文字・小文字、空白の違いを無視する）。"""
+    return unicodedata.normalize("NFKC", name).replace(" ", "").casefold()
+
+
+def create_collectors() -> dict[str, CncCollector]:
+    """設定（CNC_COLLECTOR / CNC_MACHINES）に応じた収集処理を、機械名 → 収集処理 で返す。
+
+    CNC_MACHINES が空なら、COLLECTOR_URL の 1 台だけ（機械名は空）。
+    """
     kind = settings.cnc_collector
-    if kind == "http":
-        return HttpCollector(settings.collector_url, settings.collector_timeout, settings.collector_token)
+    if kind not in ("http", "fake"):
+        raise CncError(f"CNC_COLLECTOR の値が不正です: {kind!r}（http / fake）")
+    machines = parse_machines(settings.cnc_machines) or [("", settings.collector_url)]
     if kind == "fake":
-        return FakeCollector()
-    raise CncError(f"CNC_COLLECTOR の値が不正です: {kind!r}（http / fake）")
+        return {name: FakeCollector(name) for name, _ in machines}
+    return {
+        name: HttpCollector(url, settings.collector_timeout, settings.collector_token, machine=name)
+        for name, url in machines
+    }
+
+
+def create_collector() -> CncCollector:
+    """1 台目の収集処理（1 台だけを扱う処理向け）。"""
+    return next(iter(create_collectors().values()))

@@ -6,6 +6,8 @@
   /spindles                                 主軸の実回転数
   /pmc?type=R&start=100&data_type=byte&count=1
                                             PMC の値
+  /operation                                運転モード・運転状態・プログラム番号・送り・主軸負荷
+  /positions                                各軸の位置（絶対・機械・相対・残移動量）
   /history/alarms?since=<ISO8601>&limit=50  アラームの発生・解除の履歴
   /history/alarm_counts?since=<ISO8601>&until=<ISO8601>
                                             アラームのコードごとの発生回数（until は省略可。件数の上限なし）
@@ -187,6 +189,8 @@ class CollectorHandler(BaseHTTPRequestHandler):
             "/alarms": self._alarms,
             "/spindles": self._spindles,
             "/pmc": self._pmc,
+            "/operation": self._operation,
+            "/positions": self._positions,
             "/history/alarms": self._history_alarms,
             "/history/alarm_counts": self._history_alarm_counts,
             "/history/spindles": self._history_spindles,
@@ -244,6 +248,12 @@ class CollectorHandler(BaseHTTPRequestHandler):
 
     def _spindles(self, query: dict) -> dict:
         return {"source": self.backend.source, "spindles": self.backend.read_spindles()}
+
+    def _operation(self, query: dict) -> dict:
+        return {"source": self.backend.source, "operation": self.backend.read_operation()}
+
+    def _positions(self, query: dict) -> dict:
+        return {"source": self.backend.source, "axes": self.backend.read_positions()}
 
     def _pmc(self, query: dict) -> dict:
         adr_type = (_param(query, "type") or "").upper()

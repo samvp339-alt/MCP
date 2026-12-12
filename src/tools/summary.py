@@ -10,13 +10,14 @@ from pydantic import Field
 from src.cnc.analysis import investigate_alarms, make_shift_report
 from src.cnc.models import InvestigationResult, ShiftReport, TrendResult
 from src.cnc.trends import detect_trends
-from src.tools.runtime import ToolSpec, run_cnc
+from src.tools.runtime import MachineArg, ToolSpec, run_cnc
 
 
 def cnc_investigate_alarms(
     alarm_code: Annotated[
         str, Field(description="調べるアラームコード（例: PS0010）。空なら発生中のアラームすべて")
     ] = "",
+    machine: MachineArg = None,
 ) -> InvestigationResult:
     """アラームの原因調査に必要な情報を 1 回でまとめて集める（自動調査）。
 
@@ -30,7 +31,7 @@ def cnc_investigate_alarms(
     使わない場面: 今のアラームの一覧だけでよいとき（cnc_read_alarms）。
     期間全体の振り返り・引き継ぎ・日報は cnc_shift_report を使う。
     """
-    result, _ = run_cnc("cnc_investigate_alarms", lambda c: investigate_alarms(c, alarm_code))
+    result, _, _ = run_cnc("cnc_investigate_alarms", lambda c: investigate_alarms(c, alarm_code), machine)
     return result
 
 
@@ -38,6 +39,7 @@ def cnc_shift_report(
     hours: Annotated[
         float, Field(gt=0, le=24 * 7, description="直近何時間を集計するか（シフトの長さ。日報なら 24）。既定は 8 時間")
     ] = 8,
+    machine: MachineArg = None,
 ) -> ShiftReport:
     """直近の期間のアラームと主軸の稼働を集計し、引き継ぎ・日報をまとめる。
 
@@ -52,13 +54,14 @@ def cnc_shift_report(
     回転数の推移を見たいとき（cnc_read_spindle_history）、今のアラームを調べるとき（cnc_investigate_alarms）。
     注意: 収集ツールの履歴（--db）が必要。
     """
-    result, _ = run_cnc("cnc_shift_report", lambda c: make_shift_report(c, hours))
+    result, _, _ = run_cnc("cnc_shift_report", lambda c: make_shift_report(c, hours), machine)
     return result
 
 
 def cnc_detect_trends(
     hours: Annotated[float, Field(gt=0, le=24 * 7, description="直近何時間を見るか。既定は 24 時間")] = 24,
     baseline_days: Annotated[int, Field(ge=1, le=29, description="比べる基準期間（直近の期間の前の何日間か）。既定は 7 日")] = 7,
+    machine: MachineArg = None,
 ) -> TrendResult:
     """直近の期間を過去の基準期間と比べ、アラームの繰り返し・増加と、主軸のいつもと違う様子を見つける。
 
@@ -72,7 +75,7 @@ def cnc_detect_trends(
     使わない場面: 個々のアラームの履歴一覧（cnc_read_alarm_history）、期間の振り返り（cnc_shift_report）。
     注意: 判定は気づくきっかけで、故障の予兆と断定するものではない。収集ツールの履歴（--db）が必要。
     """
-    result, _ = run_cnc("cnc_detect_trends", lambda c: detect_trends(c, hours, baseline_days))
+    result, _, _ = run_cnc("cnc_detect_trends", lambda c: detect_trends(c, hours, baseline_days), machine)
     return result
 
 

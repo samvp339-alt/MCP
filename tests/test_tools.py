@@ -7,7 +7,10 @@ from src.server import INSTRUCTIONS, mcp
 from src.tools import ALL_TOOLS
 
 EXPECTED_TOOLS = {
+    "cnc_list_machines": "CNC 機械の一覧と様子",
     "cnc_read_status": "CNC 状態まとめ",
+    "cnc_read_operation": "CNC 運転状態読み取り",
+    "cnc_read_positions": "CNC 現在位置読み取り",
     "cnc_read_alarms": "CNC アラーム読み取り",
     "cnc_read_spindle_speed": "CNC 主軸回転数読み取り",
     "cnc_read_pmc": "CNC PMC 読み取り",

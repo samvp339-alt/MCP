@@ -15,7 +15,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from src.cnc.collector import CncCollector
-from src.cnc.common import DISCLAIMER, REPEAT_THRESHOLD, fmt_time, iso, now_local, parse_ts
+from src.cnc.common import DISCLAIMER, REPEAT_THRESHOLD, fmt_time, iso, machine_of, now_local, on_machine, parse_ts
 from src.cnc.models import NOTE_FAKE, AlarmCount, AlarmTrend, SpindleStats, SpindleTrend, TrendResult
 from src.cnc.reference import get_reference
 
@@ -159,6 +159,7 @@ def detect_trends(
 
     result = TrendResult(
         source=source,
+        machine=machine_of(collector),
         period_start=iso(start),
         period_end=iso(now),
         baseline_start=iso(base_start),
@@ -173,7 +174,7 @@ def detect_trends(
 
 
 def render_trends(r: TrendResult, baseline_days: int, heading: str = "#") -> str:
-    lines = [f"{heading} 傾向（{fmt_time(r.period_start)} 〜 {fmt_time(r.period_end)}、過去 {baseline_days} 日間と比較）", ""]
+    lines = [f"{heading} 傾向{on_machine(r.machine)}（{fmt_time(r.period_start)} 〜 {fmt_time(r.period_end)}、過去 {baseline_days} 日間と比較）", ""]
     if r.source == "fake" and heading == "#":
         lines += ["**ダミーデータです（実機の値ではありません）**", ""]
     lines += [f"- {f}" for f in r.findings] + [""]

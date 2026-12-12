@@ -38,8 +38,8 @@ from urllib.request import Request, urlopen
 
 from config.settings import settings
 from src.cnc.analysis import alarm_headline, investigate_alarms, make_shift_report, render_investigation
-from src.cnc.collector import CncCollector, CncError, create_collector
-from src.cnc.common import fmt_duration, fmt_time, iso, now_local
+from src.cnc.collector import CncCollector, CncError, create_collectors, normalize_machine
+from src.cnc.common import fmt_duration, fmt_time, iso, machine_of, now_local, on_machine
 from src.cnc.models import Alarm
 from src.utils.logger import get_logger
 
@@ -63,6 +63,11 @@ class Sink(Protocol):
         ...
 
 
+def safe_name(text: str) -> str:
+    """ファイル名に使える形にする（文字・数字・_・- 以外を _ に。機械名の日本語は残す）。"""
+    return re.sub(r"[^\w-]", "_", text)
+
+
 class FileSink:
     """Markdown ファイルとして保存する（例: data/reports/20261212_101500_alarm_PS0010.md）。"""
 
@@ -71,8 +76,7 @@ class FileSink:
 
     def send(self, kind: str, title: str, body: str, at: datetime) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
-        safe = re.sub(r"[^A-Za-z0-9_-]", "_", kind)
-        path = self.directory / f"{at:%Y%m%d_%H%M%S}_{safe}.md"
+        path = self.directory / f"{at:%Y%m%d_%H%M%S}_{safe_name(kind)}.md"
         path.write_text(body + "\n", encoding="utf-8")
         logger.info("保存しました: %s", path)
 
@@ -130,9 +134,9 @@ def _strip_title(body: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _alarm_title(alarms: list[Alarm], source: str) -> str:
-    """アラーム通知の件名（ダミーデータなら先頭に [ダミー]）。"""
-    title = alarm_headline("アラーム発生", alarms)
+def _alarm_title(alarms: list[Alarm], source: str, machine: str = "") -> str:
+    """アラーム通知の件名（例: アラーム発生 1号機: PS0010 …。ダミーデータなら先頭に [ダミー]）。"""
+    title = alarm_headline(f"アラーム発生{on_machine(machine)}", alarms)
     return "[ダミー] " + title if source == "fake" else title
 
 
@@ -238,8 +242,10 @@ class Notifier:
         down_after: float = 300,
         failed_dir: str | Path | None = None,
         state_path: str | Path | None = None,
+        failed_sinks: set[int] | None = None,
     ) -> None:
         self.collector = collector
+        self.machine = machine_of(collector)  # 件名・ファイル名に入れる機械名（1 台だけで名前がなければ空）
         self.sinks = sinks
         self.report_times = report_times or []
         self.cooldown = cooldown
@@ -254,7 +260,8 @@ class Notifier:
         self._down_notified = False  # 監視停止を通知したか
         self.failed_dir = Path(failed_dir) if failed_dir else None
         self.pending: list[PendingSend] = []  # 再送待ち
-        self._failed_sinks: set[int] = set()  # この確認の中で送れなかった送り先（id）
+        # この確認の中で送れなかった送り先（id）。複数の機械を見るときは run_round で共有する
+        self._failed_sinks: set[int] = failed_sinks if failed_sinks is not None else set()
         self.state_path = Path(state_path) if state_path else None
 
         now = clock()
@@ -277,9 +284,19 @@ class Notifier:
     # --- 送信 -----------------------------------------------------------------
 
     def send(self, kind: str, title: str, body: str, at: datetime) -> None:
-        """すべての送り先に送る。失敗した送り先は再送待ちにする（例外は出さない）。"""
+        """すべての送り先に送る。失敗した送り先は再送待ちにする（例外は出さない）。
+
+        kind（ファイル名に使う種別）には機械名を付ける（1号機_alarm_PS0010）。
+        """
+        if self.machine:
+            kind = f"{self.machine}_{kind}"
         now = self.clock()
         for sink in self.sinks:
+            if id(sink) in self._failed_sinks:
+                # この確認の中で送れなかった送り先には送らず、次の確認で送る（タイムアウトを何度も待たない）
+                logger.warning("%s が止まっているため、次の確認で送ります: %s", sink, title)
+                self._queue(PendingSend(sink, kind, title, body, at, attempts=0, next_try=now, error="送り先が止まっている"))
+                continue
             try:
                 sink.send(kind, title, body, at)
             except Exception as e:  # noqa: BLE001 - 送り先の失敗でプロセスは止めない
@@ -399,7 +416,7 @@ class Notifier:
             return
         if now - self._down_since < timedelta(seconds=self.down_after):
             return
-        title = "[監視停止] CNC の状態を確認できません"
+        title = f"[監視停止]{on_machine(self.machine)} CNC の状態を確認できません"
         body = "\n".join([
             f"# {title}",
             "",
@@ -415,7 +432,7 @@ class Notifier:
     def _track_up(self, now: datetime) -> None:
         if self._down_notified and self._down_since is not None:
             seconds = int((now - self._down_since).total_seconds())
-            title = "[監視再開] CNC の状態を確認できるようになりました"
+            title = f"[監視再開]{on_machine(self.machine)} CNC の状態を確認できるようになりました"
             body = "\n".join([
                 f"# {title}",
                 "",
@@ -471,14 +488,14 @@ class Notifier:
             return False
 
         targets = [i.alarm for i in result.investigations]
-        title = _alarm_title(targets, result.source)
+        title = _alarm_title(targets, result.source, self.machine)
         self._send_alarm(targets, title, render_investigation(result, title=title), new, now)
         return True
 
     def _send_plain(self, alarms: list[Alarm], new: set[tuple[str, str]], now: datetime) -> None:
         """調査なしで、新しいアラームのコードとメッセージだけを送る。"""
         targets = [a for a in alarms if a.key in new]
-        title = _alarm_title(targets, self.collector.source)
+        title = _alarm_title(targets, self.collector.source, self.machine)
         lines = [f"# {title}", ""]
         lines += [f"- {a.label}" for a in targets]
         lines += ["", "※ 自動調査に失敗したため、アラームだけを通知しています（通知プロセスのログを確認してください）。"]
@@ -546,21 +563,46 @@ class Notifier:
 
     def tick(self) -> None:
         """アラームと定時を確認する。想定外のエラーが出てもログに残して続ける（常駐を止めない）。"""
-        now = self.clock()
-        self._failed_sinks.clear()  # この確認の中で送れなかった送り先（再送で同じ送り先を何度も待たない）
-        # アラームの確認を最初に行う（送り先が止まっていて再送に時間がかかっても、検知を遅らせない）
-        checks = (("アラームの確認", self.check_alarms), ("引き継ぎ・日報", self.check_report), ("再送", self.retry_pending))
-        for name, check in checks:
-            try:
-                check(now)
-            except Exception as e:  # 常駐プロセスはどんなエラーでも止めない
-                key = f"{type(e).__name__}: {e}"
-                if self._unexpected.get(name) != key:  # 同じエラーのトレースバックは 1 回だけ出す
-                    logger.exception("%s で想定外のエラーが起きました（次の確認で再試行します）", name)
-                    self._unexpected[name] = key
-            else:
-                if self._unexpected.pop(name, None):
-                    logger.info("%s が回復しました", name)
+        run_round([self])
+
+    def _run_check(self, name: str, check: Callable[[datetime], object], now: datetime) -> None:
+        try:
+            check(now)
+        except Exception as e:  # 常駐プロセスはどんなエラーでも止めない
+            key = f"{type(e).__name__}: {e}"
+            if self._unexpected.get(name) != key:  # 同じエラーのトレースバックは 1 回だけ出す
+                logger.exception("%s%s で想定外のエラーが起きました（次の確認で再試行します）", name, on_machine(self.machine))
+                self._unexpected[name] = key
+        else:
+            if self._unexpected.pop(name, None):
+                logger.info("%s%s が回復しました", name, on_machine(self.machine))
+
+
+# アラームの確認を最初に行う（送り先が止まっていて再送に時間がかかっても、検知を遅らせない）
+CHECKS = (("アラームの確認", "check_alarms"), ("引き継ぎ・日報", "check_report"), ("再送", "retry_pending"))
+
+
+def run_round(notifiers: list[Notifier]) -> None:
+    """すべての機械を 1 回確認する。
+
+    確認の種類ごとに全機械を回す（すべての機械のアラームを確認してから、日報・再送に進む）。
+    送れなかった送り先の記録（failed_sinks）を機械の間で共有すれば、止まっている送り先のタイムアウトを
+    待つのは 1 回の確認につき送り先ごとに最大 1 回で済む。
+    """
+    nows = [n.clock() for n in notifiers]
+    for n in notifiers:
+        n._failed_sinks.clear()  # この確認の中で送れなかった送り先（再送で同じ送り先を何度も待たない）
+    for name, attr in CHECKS:
+        for n, now in zip(notifiers, nows, strict=True):
+            n._run_check(name, getattr(n, attr), now)
+
+
+def machine_state_path(base: str | Path, machine: str) -> Path:
+    """機械ごとの状態ファイル（notifier_state.json → notifier_state_1号機.json。機械名がなければそのまま）。"""
+    base = Path(base)
+    if not machine:
+        return base
+    return base.with_name(f"{base.stem}_{safe_name(machine)}{base.suffix}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -569,6 +611,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hours", type=float, default=8, help="--report-now の集計時間（既定 8 時間）")
     p.add_argument("--investigate-now", action="store_true", help="発生中のアラームを 1 回調査して送り、終了する")
     p.add_argument("--notify-existing", action="store_true", help="起動時に発生中のアラームも通知する")
+    p.add_argument("--machine", help="対象の機械名（CNC_MACHINES の名前）。省略するとすべての機械")
     return p.parse_args(argv)
 
 
@@ -577,49 +620,67 @@ def main(argv: list[str] | None = None) -> None:
     sinks = make_sinks()
     if not sinks:
         logger.warning("送り先がありません（NOTIFY_DIR か NOTIFY_WEBHOOK_URL を設定してください）")
-    collector = create_collector()
+    try:
+        collectors = create_collectors()
+    except CncError as e:
+        logger.error("%s", e)
+        raise SystemExit(2) from e
+    if args.machine:
+        key = normalize_machine(args.machine)
+        collectors = {n: c for n, c in collectors.items() if normalize_machine(n) == key}
+        if not collectors:
+            logger.error("機械「%s」は CNC_MACHINES に登録されていません", args.machine)
+            raise SystemExit(2)
     report_times = parse_report_times(settings.notify_report_times)
     failed_dir = Path(settings.notify_dir) / "failed" if settings.notify_dir else None
     one_shot = args.report_now or args.investigate_now
+    failed_sinks: set[int] = set()  # 送れなかった送り先の記録は、すべての機械で共有する
 
-    def make_notifier(state_path: str | None) -> Notifier:
+    def make_notifier(collector: CncCollector, state_path: Path | None) -> Notifier:
         return Notifier(
             collector, sinks, report_times, settings.notify_cooldown, args.notify_existing,
             down_after=settings.notify_down_after, failed_dir=failed_dir, state_path=state_path,
+            failed_sinks=failed_sinks,
         )
 
     if one_shot:
-        notifier = make_notifier(None)  # 1 回だけの実行は、常駐の定時の記録に影響させない
-        if args.report_now:
-            ok = notifier.send_report(args.hours)
-        else:
-            try:
-                result = investigate_alarms(collector)
-            except CncError as e:
-                logger.error("調査できません: %s", e)
-                raise SystemExit(1) from e
-            kind = f"alarm_{result.investigations[0].alarm.code}" if result.investigations else "alarm_none"
-            notifier.send(kind, result.report.splitlines()[0].removeprefix("# "), result.report, now_local())
-            ok = True
-        sent = notifier.flush_pending()  # 送れなかったものは failed に保存して終了する
+        ok = True
+        sent = True
+        for collector in collectors.values():
+            notifier = make_notifier(collector, None)  # 1 回だけの実行は、常駐の定時の記録に影響させない
+            if args.report_now:
+                ok = notifier.send_report(args.hours) and ok
+            else:
+                try:
+                    result = investigate_alarms(collector)
+                except CncError as e:
+                    logger.error("調査できません%s: %s", on_machine(notifier.machine), e)
+                    ok = False
+                    continue
+                kind = f"alarm_{result.investigations[0].alarm.code}" if result.investigations else "alarm_none"
+                notifier.send(kind, result.report.splitlines()[0].removeprefix("# "), result.report, now_local())
+            sent = notifier.flush_pending() and sent  # 送れなかったものは failed に保存して終了する
         raise SystemExit(0 if ok and sent else 1)
 
-    notifier = make_notifier(settings.notify_state_path or None)
+    state = settings.notify_state_path
+    notifiers = [make_notifier(c, machine_state_path(state, name) if state else None) for name, c in collectors.items()]
     logger.info(
-        "通知を開始します（確認間隔 %s 秒、送り先: %s、定時: %s）",
+        "通知を開始します（機械: %s、確認間隔 %s 秒、送り先: %s、定時: %s）",
+        "、".join(n or "(名前なし)" for n in collectors),
         settings.notify_poll_interval,
         ", ".join(map(str, sinks)) or "なし",
         ", ".join(t.strftime("%H:%M") for t in report_times) or "なし",
     )
     try:
         while True:
-            notifier.tick()
+            run_round(notifiers)
             time.sleep(settings.notify_poll_interval)
     except KeyboardInterrupt:
         logger.info("停止します")
     finally:
-        if notifier.pending:
-            notifier.flush_pending()
+        for notifier in notifiers:
+            if notifier.pending:
+                notifier.flush_pending()
 
 
 if __name__ == "__main__":

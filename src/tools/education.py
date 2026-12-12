@@ -12,7 +12,7 @@ from src.cnc.collector import CncError
 from src.cnc.models import ExplainResult, QuizResult
 from src.cnc.reference import get_reference
 from src.cnc.training import explain_alarm, make_quiz
-from src.tools.runtime import ToolSpec, base_notes, get_collector, since_iso
+from src.tools.runtime import ToolSpec, base_notes, get_collector, get_collectors, since_iso
 
 
 def cnc_explain_alarm(
@@ -36,6 +36,9 @@ def cnc_training_quiz(
     count: Annotated[int, Field(ge=1, le=20, description="問題数")] = 5,
     days: Annotated[int, Field(ge=1, le=30, description="よく出たアラームを調べる期間 [日]")] = 30,
     seed: Annotated[int | None, Field(description="同じ問題を作り直すときの乱数の種。省略すると毎回変わる")] = None,
+    machine: Annotated[
+        str | None, Field(description="よく出たアラームを調べる機械名（例: 1号機）。省略するとすべての機械を合わせて数える")
+    ] = None,
 ) -> QuizResult:
     """新人の学習用に、アラームの原因・対処を問う選択式のクイズを作る。
 
@@ -51,14 +54,22 @@ def cnc_training_quiz(
     since = since_iso(timedelta(days=days))
     notes: list[str] = []
     source = None
+    totals: dict[str, int] = {}
     try:
-        collector = get_collector()
-        counts = collector.read_alarm_counts(since)
-        source = collector.source
-    except CncError as e:
-        counts = []
-        notes.append(f"履歴を読めないため、よく出るアラームを優先せずに出題しました: {e}")
-    frequent = [c.code for c in counts]  # 収集ツールが回数の多い順に返す
+        collectors = [get_collector(machine)] if machine else list(get_collectors().values())
+    except CncError as e:  # 設定（CNC_MACHINES など）の誤り
+        collectors = []
+        notes.append(f"機械の設定を読めないため、よく出るアラームを優先せずに出題しました: {e}")
+    for collector in collectors:
+        try:
+            counts = collector.read_alarm_counts(since)
+            source = collector.source
+        except CncError as e:
+            notes.append(f"履歴を読めないため、よく出るアラームを優先せずに出題しました: {e}")
+            continue
+        for c in counts:
+            totals[c.code] = totals.get(c.code, 0) + c.count
+    frequent = sorted(totals, key=lambda code: (-totals[code], code))  # 回数の多い順
     questions, quiz_notes = make_quiz(get_reference().alarm_guides(), frequent, count, seed)
     notes = base_notes(source) + notes
     return QuizResult(
