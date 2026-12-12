@@ -1,5 +1,6 @@
 my-mcp-server 設定一覧
 作成日: 2026-11-28
+更新日: 2026-12-12（通知プロセス・自動調査・日報・傾向・新人の教育・認証・UTC 保存を反映）
 対象: C:\work\MCP
 
 ======================================================================
@@ -11,10 +12,12 @@ my-mcp-server 設定一覧
 Python 要件     : >=3.10
 使用 Python     : 3.15 (.python-version)
 ビルド          : hatchling（パッケージ対象: src, config）
-起動コマンド    : my-mcp-server -> src.server:main
+起動コマンド    : my-mcp-server   -> src.server:main     （MCP サーバ）
+                  my-mcp-notifier -> src.notifier:main   （通知プロセス）
+                  ※ my-mcp-notifier は uv sync 後に使える。それまでは uv run python -m src.notifier
 
 依存パッケージ:
-  - mcp[cli] >=2.3,<3   (ロック済み: mcp 2.3.0)
+  - mcp[cli] >=2.3,<3   (ロック済み: mcp 2.3.0。streamable-http の uvicorn も含む)
   - python-dotenv >=1.0 (ロック済み: 1.2.4)
 
 開発用依存 (extra: dev):
@@ -25,40 +28,60 @@ pytest 設定:
   - asyncio_mode = auto
   - asyncio_default_fixture_loop_scope = function
   - testpaths = tests
+  - pythonpath = .（cnc_collector をテストから import するため）
 
 ======================================================================
 2. 実行時設定 (config/settings.py)
 ======================================================================
 読み込み元: 環境変数 → プロジェクト直下の .env（既存の環境変数は上書きしない）
-現状: .env は存在しないため、すべて既定値で動作
+現状: .env は存在しないため、すべて既定値で動作（テンプレート: .env.example）
 
+MCP サーバ
 項目              環境変数           既定値 / 現在値
 ----------------  -----------------  ----------------
 server_name       MCP_SERVER_NAME    my-mcp-server
 version           (固定)             0.1.0
 log_level         LOG_LEVEL          INFO
 transport         MCP_TRANSPORT      stdio  (stdio / streamable-http)
-example_api_key   EXAMPLE_API_KEY    未設定
+mcp_http_host     MCP_HTTP_HOST      127.0.0.1（streamable-http のときだけ使う）
+mcp_http_port     MCP_HTTP_PORT      8000
+mcp_auth_token    MCP_AUTH_TOKEN     未設定（ローカル以外で待ち受けるときは必須。ないと起動しない）
+example_api_key   EXAMPLE_API_KEY    未設定（テンプレートの名残。未使用）
 cnc_collector     CNC_COLLECTOR      http   (http = 収集ツールを HTTP で呼ぶ / fake = ダミー)
 collector_url     COLLECTOR_URL      http://127.0.0.1:8800
 collector_timeout COLLECTOR_TIMEOUT  15 [秒]（収集ツールの CNC_TIMEOUT より長くする）
+collector_token   COLLECTOR_TOKEN    未設定（収集ツールにトークンを設定したら同じ値）
 alarm_guide_path  ALARM_GUIDE_PATH   data/alarm_guide.csv（アラーム解説）
 pmc_signals_path  PMC_SIGNALS_PATH   data/pmc_signals.csv（PMC 信号名）
+alarm_types_path  ALARM_TYPES_PATH   data/alarm_types.csv（アラーム種別の説明）
+
+通知プロセス (my-mcp-notifier) ※MCP サーバと同じ .env を読む
+項目                   環境変数               既定値 / 現在値
+---------------------  ---------------------  ----------------
+notify_poll_interval   NOTIFY_POLL_INTERVAL   10 [秒]（アラームを確認する間隔）
+notify_cooldown        NOTIFY_COOLDOWN        300 [秒]（同じコードを再通知しない時間）
+notify_down_after      NOTIFY_DOWN_AFTER      300 [秒]（続けて読めなければ「監視停止」を通知。0 で無効）
+notify_dir             NOTIFY_DIR             data/reports（Markdown で保存。空で保存しない）
+notify_webhook_url     NOTIFY_WEBHOOK_URL     未設定（Teams / Slack など。未設定なら外部へ送らない）
+notify_webhook_format  NOTIFY_WEBHOOK_FORMAT  text  (text = {"text": 本文} / teams = Adaptive Card)
+notify_report_times    NOTIFY_REPORT_TIMES    未設定（例: 08:00,20:00。前の時刻からの分を集計）
+起動オプション: --report-now [--hours 8] / --investigate-now / --notify-existing
 
 CNC データ収集ツール (cnc_collector) の設定 ※.env は読まない。環境変数またはオプションで指定
-オプション      環境変数            既定値
---------------  ------------------  ----------------
---host          COLLECTOR_HOST      127.0.0.1
---port          COLLECTOR_PORT      8800
---backend       COLLECTOR_BACKEND   focas   (focas / fake)
---dll           FOCAS_DLL_PATH      Fwlib32.dll
---cnc-host      CNC_HOST            127.0.0.1
---cnc-port      CNC_PORT            8193
---cnc-timeout   CNC_TIMEOUT         10 [秒]
---db            COLLECTOR_DB        data/cnc_history.db（空文字で履歴無効）
+オプション        環境変数                   既定値
+----------------  -------------------------  ----------------
+--host            COLLECTOR_HOST             127.0.0.1
+--port            COLLECTOR_PORT             8800
+--token           COLLECTOR_TOKEN            未設定（ローカル以外で待ち受けるときは必須。ないと起動しない）
+--backend         COLLECTOR_BACKEND          focas   (focas / fake)
+--dll             FOCAS_DLL_PATH             Fwlib32.dll
+--cnc-host        CNC_HOST                   127.0.0.1
+--cnc-port        CNC_PORT                   8193
+--cnc-timeout     CNC_TIMEOUT                10 [秒]
+--db              COLLECTOR_DB               data/cnc_history.db（空文字で履歴無効）
 --record-interval COLLECTOR_RECORD_INTERVAL  10 [秒]（0 で記録しない）
 --retention-days  COLLECTOR_RETENTION_DAYS   30 [日]（0 で削除しない）
---log-level     LOG_LEVEL           INFO
+--log-level       LOG_LEVEL                  INFO
 
 ======================================================================
 3. MCP サーバ構成 (src/server.py)
@@ -66,58 +89,104 @@ CNC データ収集ツール (cnc_collector) の設定 ※.env は読まない�
 実装        : MCP Python SDK v2 の MCPServer
 instructions: src/server.py の INSTRUCTIONS。ツール選択のガイドとして以下を記載
               - 質問の種類ごとに使うツール（漠然とした質問は cnc_read_status、
-                過去のことは *_history、信号名だけなら cnc_find_pmc_signal → cnc_read_pmc）
+                過去のことは *_history、信号名だけなら cnc_find_pmc_signal → cnc_read_pmc、
+                原因調査は cnc_investigate_alarms、引き継ぎ・日報は cnc_shift_report、
+                傾向は cnc_detect_trends、意味・注意は cnc_explain_alarm、クイズは cnc_training_quiz）
               - 結果の扱い（notes を必ず伝える、source=fake はダミーと明示、
-                guide がないアラームの原因は推測で断定しない、エラーの「次にすること」を伝える）
+                guide がないアラームの原因は推測で断定しない、findings は事実として扱い原因と断定しない、
+                エラーの「次にすること」を伝える）
               - できないこと（書き込み、プログラム・パラメータ・位置などの読み取り）は
                 呼ばずに未対応と答える
+streamable-http: src/http_auth.py の Bearer トークン認証で包み、uvicorn で起動
+                （MCP_AUTH_TOKEN があればすべての要求に Authorization: Bearer <トークン> が必要）
 
-ツール (src/tools/cnc.py)  ※すべて読み取り専用 (readOnlyHint=true, destructiveHint=false)
+ツール (src/tools/)  ※すべて読み取り専用 (readOnlyHint=true, destructiveHint=false)
   ツール名は cnc_ で始める。説明文に「使う場面」「返す内容」「使わない場面」を書く
   結果には notes（回答時に伝える補足）を付ける
+  登録: src/tools/__init__.py の ALL_TOOLS（= CNC_TOOLS + SUMMARY_TOOLS + EDUCATION_TOOLS）
 
-  ツール名                  表示名 (title)          内容
-  - cnc_read_status         CNC 状態まとめ           アラーム＋主軸回転数＋要約文（summary）
-  - cnc_read_alarms         CNC アラーム読み取り     現在のアラーム（guide = 解説付き）
-  - cnc_read_spindle_speed  CNC 主軸回転数読み取り   各主軸の実回転数 [min^-1]
-  - cnc_read_pmc            CNC PMC 読み取り         PMC の値＋信号名・ビットごとの ON/OFF
+  cnc.py（現在の値・履歴・参照）
+  ツール名                   表示名 (title)             内容
+  - cnc_read_status          CNC 状態まとめ              アラーム＋主軸回転数＋要約文（summary）
+  - cnc_read_alarms          CNC アラーム読み取り        現在のアラーム（guide = 解説付き）
+  - cnc_read_spindle_speed   CNC 主軸回転数読み取り      各主軸の実回転数 [min^-1]
+  - cnc_read_pmc             CNC PMC 読み取り            PMC の値＋信号名・ビットごとの ON/OFF
       address 例: R100 / X8 / D0（対応種別: G F Y X A R T K C D E）
       ビット指定（X8.4）は不可。指定するとバイトで読む方法をエラーで案内する
       data_type: byte / word / long、count: 1〜100
-  - cnc_find_pmc_signal     PMC 信号名検索           信号名・説明からアドレスを探す
-                                                     （CNC にアクセスしない。openWorldHint=false）
-  - cnc_read_alarm_history  CNC アラーム履歴         hours=1〜720（既定 24）、発生・解除日時
-  - cnc_read_spindle_history CNC 主軸回転数履歴      minutes=1〜10080（既定 60）、統計＋最近の記録
-  排他制御: threading.Lock で収集処理の呼び出しを直列化
-  エラー  : CncError / 入力エラーは ToolError (isError=true) で返す。
-            収集ツールのエラーコード（EW_SOCKET など）に応じて「次にすること」を付ける
+  - cnc_find_pmc_signal      PMC 信号名検索              信号名・説明からアドレスを探す
+                                                         （CNC にアクセスしない。openWorldHint=false）
+  - cnc_read_alarm_history   CNC アラーム履歴            hours=1〜720（既定 24）、発生・解除日時、
+                                                         interrupted（読めなくなり区切った）/ continued（続き）
+  - cnc_read_spindle_history CNC 主軸回転数履歴          minutes=1〜10080（既定 60）、統計＋最近の記録
+
+  summary.py（まとめ。処理は src/cnc/analysis.py / trends.py で通知プロセスと共通）
+  - cnc_investigate_alarms   CNC アラーム自動調査        解説・発生回数（24 時間 / 7 日）・前回の発生・
+                                                         関連 PMC 信号・主軸の様子・報告文（alarm_code 省略可）
+  - cnc_shift_report         CNC 引き継ぎ・日報          hours（既定 8、最大 168）のアラーム回数・発生時間・
+                                                         主軸の回転割合・過去 7 日との傾向・本文（Markdown）
+  - cnc_detect_trends        CNC 繰り返し・傾向の検出    hours（既定 24）を baseline_days（既定 7）と比較。
+                                                         増加 / 新規 / 繰り返し / 減少、主軸の変化
+
+  education.py（新人の教育。処理は src/cnc/training.py）
+  - cnc_explain_alarm        アラームの新人向け説明      種別・内容・原因・確認手順・対処・注意・連絡する条件
+                                                         （CNC にアクセスしない。openWorldHint=false）
+  - cnc_training_quiz        アラームのクイズ            原因・対処を問う選択式（count 1〜20、days、seed）。
+                                                         最近よく出たアラームを優先。履歴なしでも作れる
+
+  runtime.py（ツールではない）
+    排他制御: threading.Lock で収集処理の呼び出しを直列化（run_cnc）
+    エラー  : CncError / 入力エラーは ToolError (isError=true) で返す。
+              収集ツールのエラーコード（EW_SOCKET / UNAUTHORIZED / NOT_FOUND など）に応じて「次にすること」を付ける
 
 プロンプト (src/prompts.py)  ※Copilot Chat では「/」から選ぶ
-  - check_machine_status  機械の状態確認       cnc_read_status → 要約
-  - investigate_alarms    アラームの原因調査   cnc_read_alarms → cnc_read_alarm_history → まとめ
-                          （引数 alarm_code: 省略可）
-  - check_pmc_signal      PMC 信号の状態確認   cnc_find_pmc_signal → cnc_read_pmc（引数 signal）
+  - check_machine_status  機械の状態確認         cnc_read_status → 要約
+  - investigate_alarms    アラームの原因調査     cnc_investigate_alarms → アラームごとにまとめ（引数 alarm_code: 省略可）
+  - check_pmc_signal      PMC 信号の状態確認     cnc_find_pmc_signal → cnc_read_pmc（引数 signal）
+  - make_shift_report     引き継ぎ・日報の作成   cnc_shift_report → 引き継ぎ事項（引数 hours）
+  - check_trends          傾向の確認             cnc_detect_trends → 必要なら cnc_explain_alarm（引数 hours）
+  - training_quiz         新人向けアラームクイズ cnc_training_quiz → 1 問ずつ出題し、回答後に正誤と解説（引数 count）
 
 参照データ (src/cnc/reference.py, data/*.csv)
-  - alarm_guide.csv  code,title,cause,action      → アラームの guide
-  - pmc_signals.csv  address,bit,name,comment     → PMC の signals、信号名検索
+  - alarm_guide.csv  code,title,cause,action[,signals,steps,caution,escalate] → アラームの guide
+      signals  : 自動調査で状態を確認する PMC 信号（X8.4 や信号名を ; 区切り）
+      steps    : 現場での確認手順（; 区切り）
+      caution  : 安全上の注意
+      escalate : 自分で対応せず連絡する条件と連絡先
+  - pmc_signals.csv  address,bit,name,comment            → PMC の signals、信号名検索
+  - alarm_types.csv  type,name,description                → アラーム種別（PS, SV など）の説明
   - UTF-8 / Shift_JIS(cp932) のどちらでも読める。更新時刻が変わると自動で読み直す
   - 入っている行は【記入例・要確認】。マニュアル・ラダーのシンボル表から正式な内容に書き換える
 
-収集処理との接続部 (src/cnc/)
+収集処理との接続部・処理 (src/cnc/)
   - collector.py  CncCollector（インターフェース）
-                  HttpCollector（収集ツールをローカル HTTP で呼ぶ。標準ライブラリの urllib）
+                  HttpCollector（収集ツールを HTTP で呼ぶ。urllib。COLLECTOR_TOKEN があれば Bearer を付ける）
                   FakeCollector（MCP 単体で動かすダミー）
                   create_collector()（CNC_COLLECTOR で切り替え）
-  - models.py     Alarm / AlarmEvent / Spindle / SpindleStats / PmcValue / PmcSignal /
-                  StatusResult などのデータモデル
+  - models.py     Alarm / AlarmEvent / AlarmCount / Spindle / SpindleStats / PmcValue / PmcSignal /
+                  StatusResult / InvestigationResult / ShiftReport / TrendResult / ExplainResult /
+                  QuizResult などのデータモデル
   - reference.py  参照データ（CSV）の読み込み
+  - analysis.py   アラームの自動調査、引き継ぎ・日報の集計（LLM は使わない）
+  - trends.py     繰り返しと傾向の検出（回数は収集ツールが SQL で数える）
+  - training.py   新人向けの説明、クイズの作成
+  - common.py     時刻の扱い（日時に変換して比較する）、共通の定数・注意書き
   - PMC アドレス上限: 65535（FOCAS の pmc_rdpmcrng が unsigned short のため）
+
+傾向の判定（src/cnc/trends.py）
+  - 増加    : 直近 3 回以上、かつ基準期間の平均の 2 倍以上
+  - 新規    : 基準期間には出ておらず、直近に出た
+  - 繰り返し: 直近 3 回以上（増加ではない）
+  - 減少    : 基準期間に平均 1 回以上出ていたが、直近は 0 回
+  - 主軸    : 回転中の割合 20 ポイント以上 / 回転中の平均 20% 以上の変化 / 最大が基準の 1.1 倍超
+              （記録が直近・基準とも 30 件以上のとき）
+  - 基準期間の記録がなければ「繰り返し」だけを判定する
+  ※しきい値は仮の値（実データでの調整は未実施）
 
 ======================================================================
 3-2. CNC データ収集ツール (cnc_collector/)  ※MCP サーバとは別プロセス
 ======================================================================
-構成: MCP サーバ(64bit) --HTTP--> 収集ツール(32bit Python) --FOCAS2--> CNC GUIDE
+構成: MCP サーバ・通知プロセス(64bit) --HTTP--> 収集ツール(32bit Python) --FOCAS2--> CNC GUIDE / 実機
 理由: Fwlib32.dll は 32bit DLL のため 64bit の MCP サーバから読み込めない
 依存: 標準ライブラリのみ（32bit 環境にパッケージ不要）
 起動: python -m cnc_collector --backend focas --dll <Fwlib32.dll のパス>
@@ -125,19 +194,42 @@ instructions: src/server.py の INSTRUCTIONS。ツール選択のガイドとし
   - focas.py     Fwlib32.dll の ctypes バインディング（__stdcall / WinDLL）
                  cnc_allclibhndl3 / cnc_freelibhndl / cnc_rdalmmsg2 /
                  cnc_rdspdlname / cnc_acts2 / pmc_rdpmcrng
-                 ※実 DLL・CNC GUIDE での動作確認は未実施
-  - backends.py  FocasBackend（接続ハンドルを再利用。EW_SOCKET/EW_HANDLE 時は
-                 1 回だけ再接続）、FakeBackend（ダミー）
+                 ※実 DLL・CNC GUIDE・実機での動作確認は未実施（リリース前に必須）
+  - backends.py  FocasBackend（接続ハンドルを再利用。使用中のハンドルで EW_SOCKET/EW_HANDLE なら
+                 1 回だけ再接続。接続に失敗したら 5 秒から倍々・最大 30 秒の待ち時間中は
+                 接続を試さずすぐエラーを返す）、FakeBackend（ダミー）
   - api.py       HTTP API（シングルスレッドで 1 件ずつ処理）
                    GET /health, /alarms, /spindles,
                    /pmc?type=R&start=100&data_type=byte&count=1,
-                   /history/alarms?since=..&limit=.., /history/spindles?since=..&name=..&limit=..
+                   /history/alarms?since=..&limit=..,
+                   /history/alarm_counts?since=..&until=..（コードごとの回数。件数の上限なし）,
+                   /history/spindles?since=..&until=..&name=..&limit=..
                  履歴の定期記録は serve_forever の service_actions（同じスレッド）で行う
-                 エラー: 400 入力 / 404 パス / 502 CNC 読み取り / 503 履歴無効 / 500 想定外
+                 認証: トークンを設定するとすべての要求に Authorization: Bearer が必要（/health も含む）
+                 エラー: 400 入力 / 401 認証 / 404 パス / 502 CNC 読み取り / 503 履歴無効 / 500 想定外
                  応答形式: {"error": {"code": "...", "message": "..."}}
-  - history.py   履歴の SQLite（alarm_events: 発生〜解除を 1 行 / spindle_samples）
+  - history.py   履歴の SQLite
+                   alarm_events    : 発生〜解除を 1 行。interrupted（CNC を読めなくなり最後に読めた時刻で
+                                     区切った）/ continued（読めなかった時間の前からの続き）
+                   spindle_samples : 主軸回転数の記録
+                   collector_state : 最後に読めた時刻（last_ok_at）、時刻の形式（time_format=utc）
+                 時刻は UTC で保存し、API ではローカル時刻で返す（以前の DB は開いたときに 1 回だけ変換）
+                 収集ツールの再起動時も、発生中のまま残ったアラームを最後に読めた時刻で区切る
                  保存期間を過ぎたデータは 1 時間ごとに削除（発生中のアラームは残す）
-  - __main__.py  起動処理（argparse）。127.0.0.1 以外で待ち受けると警告
+  - __main__.py  起動処理（argparse）。127.0.0.1 以外で待ち受けるのにトークンがなければ起動しない
+
+======================================================================
+3-3. 通知プロセス (src/notifier.py)  ※MCP サーバ・収集ツールとは別プロセス
+======================================================================
+起動: uv run my-mcp-notifier（常駐）
+送るもの:
+  - 新しいアラーム      : 自動調査の報告文（起動時に出ていたものは --notify-existing がなければ送らない）
+                          調査に失敗してもアラームのコードとメッセージだけは送る
+  - 定時の引き継ぎ・日報: NOTIFY_REPORT_TIMES の時刻に、前の時刻からの分（傾向を含む）
+  - 監視停止 / 監視再開 : NOTIFY_DOWN_AFTER 秒続けて読めないとき / 読めるようになったとき
+送り先: ファイル（NOTIFY_DIR）と Webhook（NOTIFY_WEBHOOK_URL）
+エラー: 想定外のエラーでも常駐を止めない（ログに残して次の確認で再試行）
+※通知プロセス自体の停止は知らせられない。Windows サービスの回復設定などで再起動する（未設定）
 
 リソース: なし
 
@@ -157,7 +249,7 @@ GitHub Copilot / VS Code (.vscode/mcp.json):
   command  : uv
   args     : --directory ${workspaceFolder} run my-mcp-server
   状態     : 作成済み。Copilot からの呼び出しは未確認
-             （確認用の質問リスト: docs/tool_selection_eval.md）
+             （確認用の質問リスト: docs/tool_selection_eval.md、45 問）
 
 Claude Code (.mcp.json、プロジェクトスコープ):
   サーバ名 : my-mcp-server
@@ -169,7 +261,9 @@ Claude Code (.mcp.json、プロジェクトスコープ):
 6. その他
 ======================================================================
 .gitignore: .venv/, __pycache__/, *.py[cod], *.egg-info/, dist/, build/,
-            .pytest_cache/, *.pyc, .env, *.dll, data/*.db, data/*.db-*
+            .pytest_cache/, *.pyc, .env, *.dll, data/*.db, data/*.db-*, data/reports/
 テスト    : tests/test_tools.py, test_cnc_tools.py, test_cnc_features.py,
-            test_cnc_collector.py, test_http_collector.py, test_history.py（計 74 件）
+            test_cnc_collector.py, test_http_collector.py, test_history.py,
+            test_analysis.py, test_notifier.py, test_trends.py, test_training.py,
+            test_review_fixes.py, test_review_fixes2.py（計 144 件）
 依存一覧  : requirements.txt（uv export で生成、pip 互換用）
