@@ -1,0 +1,346 @@
+"""通知プロセス: アラーム発生時の自動調査と、引き継ぎ・日報の定時送信。
+
+MCP サーバは質問されたときにしか動かないため、こちらを別に常駐させる。
+CNC データ収集ツール（cnc_collector）を一定間隔で確認し、
+
+- 新しいアラームが出たら、自動調査（src/cnc/analysis.py）の報告文を送る
+- NOTIFY_REPORT_TIMES の時刻に、前回の時刻からの引き継ぎ・日報を送る
+
+送り先はファイル（NOTIFY_DIR に Markdown で保存）と Webhook（Teams / Slack など）。
+LLM は使わないので、工場の外にデータを出さずに使える（Webhook を設定しなければ外部へ送らない）。
+
+例:
+  uv run my-mcp-notifier                         # 常駐
+  uv run my-mcp-notifier --report-now --hours 8  # 引き継ぎ・日報を 1 回作って終了（タスク スケジューラ向け）
+  uv run my-mcp-notifier --investigate-now       # 発生中のアラームを 1 回調査して終了
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import time
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from datetime import time as dtime
+from pathlib import Path
+from typing import Protocol
+from urllib.request import Request, urlopen
+
+from config.settings import settings
+from src.cnc.analysis import investigate_alarms, make_shift_report, now_local, render_investigation
+from src.cnc.collector import CncCollector, CncError, create_collector
+from src.utils.logger import get_logger
+
+logger = get_logger("notifier")
+
+
+# ---------------------------------------------------------------------------
+# 送り先
+# ---------------------------------------------------------------------------
+
+
+class Sink(Protocol):
+    def send(self, kind: str, title: str, body: str, at: datetime) -> None:
+        """kind はファイル名などに使う種別（alarm_PS0010 / report）。失敗したら例外。"""
+        ...
+
+
+class FileSink:
+    """Markdown ファイルとして保存する（例: data/reports/20261212_101500_alarm_PS0010.md）。"""
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+
+    def send(self, kind: str, title: str, body: str, at: datetime) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_-]", "_", kind)
+        path = self.directory / f"{at:%Y%m%d_%H%M%S}_{safe}.md"
+        path.write_text(body + "\n", encoding="utf-8")
+        logger.info("保存しました: %s", path)
+
+    def __str__(self) -> str:
+        return f"file:{self.directory}"
+
+
+class WebhookSink:
+    """Webhook に POST する。
+
+    format=text  : {"text": 本文}（Slack の Incoming Webhook など）
+    format=teams : Adaptive Card（Teams の「Webhook 要求を受信したとき」ワークフロー）
+    """
+
+    def __init__(self, url: str, fmt: str = "text", timeout: float = 10) -> None:
+        if fmt not in ("text", "teams"):
+            raise ValueError(f"NOTIFY_WEBHOOK_FORMAT の値が不正です: {fmt!r}（text / teams）")
+        self.url = url
+        self.fmt = fmt
+        self.timeout = timeout
+
+    def payload(self, title: str, body: str) -> dict:
+        if self.fmt == "teams":
+            card = {
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "type": "AdaptiveCard",
+                "version": "1.4",
+                "body": [
+                    {"type": "TextBlock", "text": title, "weight": "Bolder", "size": "Medium", "wrap": True},
+                    {"type": "TextBlock", "text": _strip_title(body), "wrap": True},
+                ],
+            }
+            return {
+                "type": "message",
+                "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive", "content": card}],
+            }
+        return {"text": body}
+
+    def send(self, kind: str, title: str, body: str, at: datetime) -> None:
+        data = json.dumps(self.payload(title, body), ensure_ascii=False).encode("utf-8")
+        req = Request(self.url, data=data, headers={"Content-Type": "application/json; charset=utf-8"}, method="POST")
+        with urlopen(req, timeout=self.timeout) as res:
+            res.read()
+        logger.info("Webhook に送りました: %s", kind)
+
+    def __str__(self) -> str:
+        return f"webhook:{self.fmt}"
+
+
+def _strip_title(body: str) -> str:
+    """本文の先頭の見出し行を除く（Teams ではタイトルを別に表示するため）。"""
+    lines = body.splitlines()
+    if lines and lines[0].startswith("# "):
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
+def make_sinks() -> list[Sink]:
+    sinks: list[Sink] = []
+    if settings.notify_dir:
+        sinks.append(FileSink(settings.notify_dir))
+    if settings.notify_webhook_url:
+        sinks.append(WebhookSink(settings.notify_webhook_url, settings.notify_webhook_format))
+    return sinks
+
+
+# ---------------------------------------------------------------------------
+# 定時
+# ---------------------------------------------------------------------------
+
+
+def parse_report_times(text: str) -> list[dtime]:
+    """"08:00,20:00" → [08:00, 20:00]（重複を除いて並べる）。"""
+    times = set()
+    for part in re.split(r"[,\s、]+", text.strip()):
+        if not part:
+            continue
+        try:
+            hour, minute = part.split(":")
+            times.add(dtime(int(hour), int(minute)))
+        except ValueError:
+            raise ValueError(f"NOTIFY_REPORT_TIMES の時刻が不正です: {part!r}（例: 08:00,20:00）") from None
+    return sorted(times)
+
+
+def next_report_at(times: list[dtime], now: datetime) -> datetime | None:
+    """now より後で最も近い定時。"""
+    if not times:
+        return None
+    for days in (0, 1):
+        day = (now + timedelta(days=days)).date()
+        for t in times:
+            at = datetime.combine(day, t, tzinfo=now.tzinfo)
+            if at > now:
+                return at
+    return None
+
+
+def report_hours(times: list[dtime], at: dtime) -> float:
+    """定時 at の集計期間 = 前の定時からの時間（定時が 1 つなら 24 時間）。"""
+    if len(times) <= 1:
+        return 24.0
+    minutes = [t.hour * 60 + t.minute for t in times]
+    cur = at.hour * 60 + at.minute
+    earlier = [m for m in minutes if m < cur]
+    prev = max(earlier) if earlier else max(minutes) - 24 * 60
+    return (cur - prev) / 60
+
+
+# ---------------------------------------------------------------------------
+# 通知
+# ---------------------------------------------------------------------------
+
+
+class Notifier:
+    """tick() を一定間隔で呼ぶと、新しいアラームと定時を確認して送る。"""
+
+    def __init__(
+        self,
+        collector: CncCollector,
+        sinks: list[Sink],
+        report_times: list[dtime] | None = None,
+        cooldown: float = 300,
+        notify_existing: bool = False,
+        clock: Callable[[], datetime] = now_local,
+    ) -> None:
+        self.collector = collector
+        self.sinks = sinks
+        self.report_times = report_times or []
+        self.cooldown = cooldown
+        self.notify_existing = notify_existing
+        self.clock = clock
+        self._known: set[tuple[str, str]] | None = None  # 前回確認したときに発生していたアラーム
+        self._last_sent: dict[str, datetime] = {}  # コード → 最後に通知した日時
+        self._next_report = next_report_at(self.report_times, clock())
+        self._failing: str | None = None  # 収集ツールを読めない間のエラー（ログを 1 回だけ出す）
+
+    # --- 送信 -----------------------------------------------------------------
+
+    def send(self, kind: str, title: str, body: str, at: datetime) -> None:
+        for sink in self.sinks:
+            try:
+                sink.send(kind, title, body, at)
+            except Exception as e:  # 送り先の失敗でプロセスは止めない
+                logger.warning("%s への送信に失敗しました: %s", sink, e)
+
+    def _cnc_failed(self, what: str, e: CncError) -> None:
+        if str(e) != self._failing:
+            logger.warning("%s: 収集ツールから読めません: %s", what, e)
+            self._failing = str(e)
+
+    def _cnc_ok(self) -> None:
+        if self._failing:
+            logger.info("収集ツールから読めるようになりました")
+            self._failing = None
+
+    # --- アラーム -------------------------------------------------------------
+
+    def _cooled_down(self, code: str, now: datetime) -> bool:
+        last = self._last_sent.get(code)
+        return last is None or now - last >= timedelta(seconds=self.cooldown)
+
+    def check_alarms(self, now: datetime | None = None) -> bool:
+        """新しいアラームがあれば調査して送る。送ったら True。"""
+        now = now or self.clock()
+        try:
+            alarms = self.collector.read_alarms()
+        except CncError as e:
+            self._cnc_failed("アラームの確認", e)
+            return False
+        self._cnc_ok()
+
+        keys = {(a.code, a.axis or "") for a in alarms}
+        if self._known is None:  # 起動直後
+            self._known = set() if self.notify_existing else keys
+            if keys and not self.notify_existing:
+                logger.info("起動時に発生中のアラーム（通知しません）: %s", ", ".join(sorted(c for c, _ in keys)))
+        new = keys - self._known
+        self._known = keys
+        new = {k for k in new if self._cooled_down(k[0], now)}
+        if not new:
+            return False
+
+        try:
+            result = investigate_alarms(self.collector, now=now)
+        except CncError as e:
+            self._cnc_failed("アラームの調査", e)
+            self._known -= new  # 次の確認で調査し直す
+            return False
+        result.investigations = [i for i in result.investigations if (i.alarm.code, i.alarm.axis or "") in new]
+        result.count = len(result.investigations)
+        if not result.investigations:  # 調査までの間に解除された
+            return False
+
+        first = result.investigations[0].alarm
+        title = f"アラーム発生: {first.code} {first.message}"
+        if result.count > 1:
+            title += f" ほか {result.count - 1} 件"
+        if result.source == "fake":
+            title = "[ダミー] " + title
+        body = render_investigation(result, title=title)
+        self.send(f"alarm_{first.code}", title, body, now)
+        for code, _ in new:
+            self._last_sent[code] = now
+        return True
+
+    # --- 引き継ぎ・日報 -------------------------------------------------------
+
+    def send_report(self, hours: float, now: datetime | None = None) -> bool:
+        now = now or self.clock()
+        try:
+            report = make_shift_report(self.collector, hours, now=now)
+        except CncError as e:
+            self._cnc_failed("引き継ぎ・日報の作成", e)
+            return False
+        self._cnc_ok()
+        title = report.report.splitlines()[0].removeprefix("# ")
+        if report.source == "fake":
+            title = "[ダミー] " + title
+        self.send("report", title, report.report, now)
+        return True
+
+    def check_report(self, now: datetime | None = None) -> bool:
+        """定時を過ぎていれば引き継ぎ・日報を送る。失敗したら次の確認で再試行する。"""
+        now = now or self.clock()
+        if self._next_report is None or now < self._next_report:
+            return False
+        hours = report_hours(self.report_times, self._next_report.time())
+        # 定時から遅れて送るときは、遅れた分も含める
+        hours += (now - self._next_report).total_seconds() / 3600
+        if not self.send_report(hours, now):
+            return False
+        self._next_report = next_report_at(self.report_times, now)
+        return True
+
+    def tick(self) -> None:
+        now = self.clock()
+        self.check_alarms(now)
+        self.check_report(now)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="my-mcp-notifier", description="アラームの自動調査と引き継ぎ・日報を通知する")
+    p.add_argument("--report-now", action="store_true", help="引き継ぎ・日報を 1 回作って送り、終了する")
+    p.add_argument("--hours", type=float, default=8, help="--report-now の集計時間（既定 8 時間）")
+    p.add_argument("--investigate-now", action="store_true", help="発生中のアラームを 1 回調査して送り、終了する")
+    p.add_argument("--notify-existing", action="store_true", help="起動時に発生中のアラームも通知する")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    sinks = make_sinks()
+    if not sinks:
+        logger.warning("送り先がありません（NOTIFY_DIR か NOTIFY_WEBHOOK_URL を設定してください）")
+    collector = create_collector()
+    report_times = parse_report_times(settings.notify_report_times)
+    notifier = Notifier(collector, sinks, report_times, settings.notify_cooldown, args.notify_existing)
+
+    if args.report_now:
+        raise SystemExit(0 if notifier.send_report(args.hours) else 1)
+    if args.investigate_now:
+        try:
+            result = investigate_alarms(collector)
+        except CncError as e:
+            logger.error("調査できません: %s", e)
+            raise SystemExit(1) from e
+        kind = f"alarm_{result.investigations[0].alarm.code}" if result.investigations else "alarm_none"
+        notifier.send(kind, result.report.splitlines()[0].removeprefix("# "), result.report, now_local())
+        return
+
+    logger.info(
+        "通知を開始します（確認間隔 %s 秒、送り先: %s、定時: %s）",
+        settings.notify_poll_interval,
+        ", ".join(map(str, sinks)) or "なし",
+        ", ".join(t.strftime("%H:%M") for t in report_times) or "なし",
+    )
+    try:
+        while True:
+            notifier.tick()
+            time.sleep(settings.notify_poll_interval)
+    except KeyboardInterrupt:
+        logger.info("停止します")
+
+
+if __name__ == "__main__":
+    main()

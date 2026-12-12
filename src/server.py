@@ -20,7 +20,9 @@ INSTRUCTIONS = """\
 
 ## ツールの使い分け
 - 「機械の状態は？」「動いている？」のような漠然とした質問 → cnc_read_status
-- 今のアラーム・エラー・異常・停止の理由 → cnc_read_alarms
+- 今のアラーム・エラー・異常の一覧と解説 → cnc_read_alarms
+- アラームの原因を調べてほしい・前にも出たか・関連信号も見てほしい → cnc_investigate_alarms
+- 引き継ぎ・日報・シフト中の振り返り → cnc_shift_report（日報なら hours=24）
 - 今の主軸（スピンドル）の回転・回転数 → cnc_read_spindle_speed
 - 過去のアラーム（昨日・さっき・繰り返し） → cnc_read_alarm_history
 - 過去の主軸回転数・推移・最大や平均 → cnc_read_spindle_history
@@ -31,6 +33,8 @@ INSTRUCTIONS = """\
 - 結果の notes に書かれた補足は必ずユーザーに伝えてください。
 - source が "fake" の結果はダミーデータです。実機の値として答えず、ダミーであることを必ず伝えてください。
 - アラームの原因と対処は guide に書かれた範囲で説明し、guide が null のものは推測で断定しないでください。
+- cnc_investigate_alarms / cnc_shift_report の findings・highlights はデータから分かった事実です。
+  原因を断定する材料として扱わず、report はユーザーが求めたらそのまま渡してください。
 - ツールがエラーを返したら、メッセージの内容と、そこに書かれた「次にすること」をユーザーに伝えてください。
 
 ## できないこと（ツールを呼ばずに、未対応であると答える）

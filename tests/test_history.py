@@ -72,7 +72,8 @@ def test_spindle_stats_and_samples(store):
     store.record_spindles([{"name": "S1", "actual_rpm": 900}, {"name": "S2", "actual_rpm": 100}], T3)
     result = store.spindle_history(SINCE, "S1", limit=2)
     assert result["stats"] == [
-        {"name": "S1", "samples": 3, "min_rpm": 0, "max_rpm": 1200, "avg_rpm": 700.0, "first_at": T1, "last_at": T3}
+        {"name": "S1", "samples": 3, "min_rpm": 0, "max_rpm": 1200, "avg_rpm": 700.0, "first_at": T1, "last_at": T3,
+         "running_samples": 2, "avg_running_rpm": 1050.0}
     ]
     # 最近の 2 件を古い順で返す
     assert [s["actual_rpm"] for s in result["samples"]] == [1200, 900]

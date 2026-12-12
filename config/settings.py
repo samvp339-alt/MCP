@@ -32,5 +32,13 @@ class Settings:
     alarm_guide_path: str = os.getenv("ALARM_GUIDE_PATH", str(PROJECT_ROOT / "data" / "alarm_guide.csv"))
     pmc_signals_path: str = os.getenv("PMC_SIGNALS_PATH", str(PROJECT_ROOT / "data" / "pmc_signals.csv"))
 
+    # 通知プロセス（my-mcp-notifier）
+    notify_poll_interval: float = float(os.getenv("NOTIFY_POLL_INTERVAL", "10"))  # アラームを確認する間隔 [秒]
+    notify_cooldown: float = float(os.getenv("NOTIFY_COOLDOWN", "300"))  # 同じコードを再通知しない時間 [秒]
+    notify_dir: str = os.getenv("NOTIFY_DIR", str(PROJECT_ROOT / "data" / "reports"))  # 空ならファイルに保存しない
+    notify_webhook_url: str | None = os.getenv("NOTIFY_WEBHOOK_URL") or None
+    notify_webhook_format: str = os.getenv("NOTIFY_WEBHOOK_FORMAT", "text").lower()  # text / teams
+    notify_report_times: str = os.getenv("NOTIFY_REPORT_TIMES", "")  # 例: 08:00,20:00（空なら送らない）
+
 
 settings = Settings()

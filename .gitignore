@@ -13,3 +13,6 @@ build/
 # 履歴 DB（収集ツールが作成）
 data/*.db
 data/*.db-*
+
+# 通知プロセスが保存する調査結果・日報
+data/reports/

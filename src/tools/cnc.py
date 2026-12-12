@@ -3,6 +3,8 @@
 - 現在の値 : cnc_read_status / cnc_read_alarms / cnc_read_spindle_speed / cnc_read_pmc
 - 履歴     : cnc_read_alarm_history / cnc_read_spindle_history（収集ツールの SQLite）
 - 参照     : cnc_find_pmc_signal（data/pmc_signals.csv）
+- まとめ   : cnc_investigate_alarms（アラームの自動調査）/ cnc_shift_report（引き継ぎ・日報）
+             処理は src/cnc/analysis.py（通知プロセス src/notifier.py と共通）
 
 すべて読み取り専用。CNC への書き込みを行うツールはここに置かない。
 ツール関数は同期関数で、SDK がワーカースレッドで実行する。
@@ -22,18 +24,24 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from config.settings import settings
+from src.cnc.analysis import investigate_alarms, make_shift_report
 from src.cnc.collector import CncCollector, CncError, create_collector
 from src.cnc.models import (
+    NOTE_FAKE,
+    NOTE_NO_ALARM,
+    NOTE_NO_GUIDE,
     PMC_MAX_ADDRESS,
     Alarm,
     AlarmHistoryResult,
     AlarmResult,
+    InvestigationResult,
     PmcAddress,
     PmcDataType,
     PmcResult,
     PmcSignal,
     PmcSignalSearchResult,
     PmcValue,
+    ShiftReport,
     Spindle,
     SpindleHistoryResult,
     SpindleResult,
@@ -49,12 +57,6 @@ A = TypeVar("A", bound=Alarm)
 
 PMC_MAX_COUNT = 100
 
-NOTE_FAKE = "これはダミーデータです（source=fake）。実機の値として扱わず、ダミーであることをユーザーに伝えてください。"
-NOTE_NO_ALARM = "現在アラームは発生していません。"
-NOTE_NO_GUIDE = (
-    "guide が null のアラームは解説が未登録です（data/alarm_guide.csv に追記できます）。"
-    "メッセージ以上の原因を推測で断定しないでください。"
-)
 
 _lock = threading.Lock()
 _collector: CncCollector | None = None
@@ -375,6 +377,54 @@ def cnc_read_spindle_history(
 
 
 # ---------------------------------------------------------------------------
+# まとめ（今の値 + 履歴 + 参照データ）
+# ---------------------------------------------------------------------------
+
+
+def cnc_investigate_alarms(
+    alarm_code: Annotated[
+        str, Field(description="調べるアラームコード（例: PS0010）。空なら発生中のアラームすべて")
+    ] = "",
+) -> InvestigationResult:
+    """アラームの原因調査に必要な情報を 1 回でまとめて集める（自動調査）。
+
+    使う場面: 「アラームの原因を調べて」「なぜ止まった？詳しく」「このアラームは前にも出た？」など、
+    アラームについて解説だけでなく発生状況まで調べてほしいとき。
+
+    返す内容: アラームごとの解説（guide）、発生日時と経過時間、同じコードの直近 24 時間・7 日間の
+    発生回数と前回の発生日時、alarm_guide.csv で指定した関連 PMC 信号の ON / OFF、
+    今と直前 10 分の主軸の様子、findings（データから分かったこと）、report（そのまま共有できる報告文）。
+
+    使わない場面: 今のアラームの一覧だけでよいとき（cnc_read_alarms）。
+    期間全体の振り返り・引き継ぎ・日報は cnc_shift_report を使う。
+    """
+    result, _ = _run("cnc_investigate_alarms", lambda c: investigate_alarms(c, alarm_code))
+    return result
+
+
+def cnc_shift_report(
+    hours: Annotated[
+        float, Field(gt=0, le=24 * 7, description="直近何時間を集計するか（シフトの長さ。日報なら 24）。既定は 8 時間")
+    ] = 8,
+) -> ShiftReport:
+    """直近の期間のアラームと主軸の稼働を集計し、引き継ぎ・日報をまとめる。
+
+    使う場面: 「引き継ぎをまとめて」「今日の日報を作って」「このシフトで何があった？」
+    「夜勤の間の様子は」など、ある期間をまとめて振り返りたいとき。
+
+    返す内容: highlights（引き継ぎ事項）、作成時点で発生中のアラーム、アラームのコードごとの
+    回数・発生時間、アラームが出ていた合計時間、主軸ごとの回転中の割合・最大回転数、
+    report（そのまま共有できる本文。Markdown）。
+
+    使わない場面: 個々のアラームの履歴を一覧で見たいとき（cnc_read_alarm_history）、
+    回転数の推移を見たいとき（cnc_read_spindle_history）、今のアラームを調べるとき（cnc_investigate_alarms）。
+    注意: 収集ツールの履歴（--db）が必要。
+    """
+    result, _ = _run("cnc_shift_report", lambda c: make_shift_report(c, hours))
+    return result
+
+
+# ---------------------------------------------------------------------------
 # 登録情報
 # ---------------------------------------------------------------------------
 
@@ -396,4 +446,6 @@ CNC_TOOLS = [
     ToolSpec(cnc_find_pmc_signal, "PMC 信号名検索", open_world=False),
     ToolSpec(cnc_read_alarm_history, "CNC アラーム履歴"),
     ToolSpec(cnc_read_spindle_history, "CNC 主軸回転数履歴"),
+    ToolSpec(cnc_investigate_alarms, "CNC アラーム自動調査"),
+    ToolSpec(cnc_shift_report, "CNC 引き継ぎ・日報"),
 ]

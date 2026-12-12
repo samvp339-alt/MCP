@@ -1,6 +1,7 @@
 """アラーム解説・PMC 信号名の参照データ（CSV）。
 
-- data/alarm_guide.csv : code,title,cause,action
+- data/alarm_guide.csv : code,title,cause,action[,signals]
+                         signals は調査で確認する PMC 信号（X8.4 や信号名を ; 区切り。省略可）
 - data/pmc_signals.csv : address,bit,name,comment（bit は 0〜7。空ならアドレス全体の名前）
 
 CSV は Excel で編集されることを想定し、UTF-8（BOM あり/なし）と Shift_JIS（cp932）の
@@ -81,7 +82,10 @@ def _parse_alarms(rows: list[dict[str, str]]) -> dict[str, AlarmGuide]:
         if not row.get("title"):
             logger.warning("alarm_guide.csv %d 行目: title が空なので読み飛ばします", i)
             continue
-        guides[code] = AlarmGuide(title=row["title"], cause=row.get("cause", ""), action=row.get("action", ""))
+        signals = [x.strip() for x in row.get("signals", "").replace("、", ";").split(";") if x.strip()]
+        guides[code] = AlarmGuide(
+            title=row["title"], cause=row.get("cause", ""), action=row.get("action", ""), signals=signals
+        )
     return guides
 
 
@@ -113,6 +117,11 @@ class ReferenceData:
 
     def alarm_guide(self, code: str) -> AlarmGuide | None:
         return self._alarms.get().get(code.upper())
+
+    def signals_named(self, name: str) -> list[PmcSignal]:
+        """信号名が完全に一致するもの（大文字小文字は区別しない）。"""
+        key = name.strip().lower()
+        return [s for s in self._signals.get() if s.name.lower() == key]
 
     def signals_at(self, address: PmcAddress) -> list[PmcSignal]:
         """指定したバイトアドレスに登録された信号（ビット順。アドレス全体の名前が先）。"""

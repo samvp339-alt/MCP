@@ -1,0 +1,253 @@
+"""通知プロセスのテスト（src/notifier.py）。"""
+
+import json
+import threading
+from datetime import datetime, time, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+from src.cnc.collector import CncError, FakeCollector
+from src.cnc.models import Alarm
+from src.notifier import FileSink, Notifier, WebhookSink, next_report_at, parse_report_times, report_hours
+
+JST = timezone(timedelta(hours=9))
+T0 = datetime(2026, 12, 12, 7, 0, 0, tzinfo=JST)
+
+PS0010 = Alarm(type="PS", number=10, code="PS0010", message="IMPROPER G-CODE")
+SV0401 = Alarm(type="SV", number=401, code="SV0401", message="IMPROPER V_READY OFF", axis="1")
+
+
+class ListSink:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, kind, title, body, at):
+        self.sent.append((kind, title, body))
+
+
+class Clock:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, **kw):
+        self.now += timedelta(**kw)
+
+
+@pytest.fixture
+def fake():
+    collector = FakeCollector()
+    collector.alarms = []
+    collector.alarm_events = []
+    return collector
+
+
+def make(fake, **kw):
+    sink = ListSink()
+    clock = Clock(T0)
+    notifier = Notifier(fake, [sink], clock=clock, **kw)
+    return notifier, sink, clock
+
+
+def test_notifies_new_alarm_once(fake):
+    notifier, sink, clock = make(fake, cooldown=300)
+    notifier.tick()
+    assert sink.sent == []
+
+    fake.alarms = [PS0010]
+    clock.advance(seconds=10)
+    notifier.tick()
+    assert len(sink.sent) == 1
+    kind, title, body = sink.sent[0]
+    assert kind == "alarm_PS0010"
+    assert title == "[ダミー] アラーム発生: PS0010 IMPROPER G-CODE"
+    assert body.startswith("# [ダミー] アラーム発生")
+
+    clock.advance(seconds=10)
+    notifier.tick()  # 続いているだけ
+    assert len(sink.sent) == 1
+
+
+def test_cooldown_for_flapping_alarm(fake):
+    notifier, sink, clock = make(fake, cooldown=300)
+    notifier.tick()
+    for _ in range(3):  # 出たり消えたりする
+        fake.alarms = [PS0010]
+        clock.advance(seconds=10)
+        notifier.tick()
+        fake.alarms = []
+        clock.advance(seconds=10)
+        notifier.tick()
+    assert len(sink.sent) == 1
+
+    clock.advance(seconds=300)
+    fake.alarms = [PS0010]
+    notifier.tick()
+    assert len(sink.sent) == 2
+
+
+def test_only_new_alarms_in_notification(fake):
+    fake.alarms = [PS0010]
+    notifier, sink, clock = make(fake)
+    notifier.tick()  # 起動時に出ていたものは通知しない
+    assert sink.sent == []
+    fake.alarms = [PS0010, SV0401]
+    notifier.tick()
+    kind, title, body = sink.sent[0]
+    assert kind == "alarm_SV0401"
+    assert "PS0010" not in body
+
+
+def test_notify_existing(fake):
+    fake.alarms = [PS0010, SV0401]
+    notifier, sink, _ = make(fake, notify_existing=True)
+    notifier.tick()
+    assert sink.sent[0][1].endswith("ほか 1 件")
+
+
+def test_collector_down_then_recovers(fake):
+    class Flaky(FakeCollector):
+        down = True
+
+        def read_alarms(self):
+            if self.down:
+                raise CncError("接続できません")
+            return super().read_alarms()
+
+    collector = Flaky()
+    collector.alarms = []
+    notifier, sink, _ = make(collector)
+    notifier.tick()
+    notifier.tick()
+    collector.down = False
+    notifier.tick()
+    collector.alarms = [PS0010]
+    notifier.tick()
+    assert len(sink.sent) == 1
+
+
+def test_sink_failure_does_not_stop(fake):
+    class Broken:
+        def send(self, *a):
+            raise OSError("書けません")
+
+    sink = ListSink()
+    notifier = Notifier(fake, [Broken(), sink], clock=Clock(T0))
+    notifier.tick()
+    fake.alarms = [PS0010]
+    notifier.tick()
+    assert len(sink.sent) == 1
+
+
+# ---------------------------------------------------------------------------
+# 定時の引き継ぎ・日報
+# ---------------------------------------------------------------------------
+
+
+def test_parse_report_times():
+    assert parse_report_times("20:00, 08:00,08:00") == [time(8), time(20)]
+    assert parse_report_times("") == []
+    with pytest.raises(ValueError):
+        parse_report_times("8時")
+
+
+def test_report_hours_and_next():
+    times = [time(8), time(17), time(20)]
+    assert report_hours(times, time(8)) == 12
+    assert report_hours(times, time(17)) == 9
+    assert report_hours(times, time(20)) == 3
+    assert report_hours([time(8)], time(8)) == 24
+    assert next_report_at(times, T0) == T0.replace(hour=8)
+    assert next_report_at(times, T0.replace(hour=21)) == (T0 + timedelta(days=1)).replace(hour=8)
+    assert next_report_at([], T0) is None
+
+
+def test_scheduled_report(fake):
+    notifier, sink, clock = make(fake, report_times=[time(8), time(20)])
+    notifier.tick()
+    assert sink.sent == []
+    clock.now = T0.replace(hour=8, minute=0, second=30)
+    notifier.tick()
+    assert len(sink.sent) == 1
+    kind, title, body = sink.sent[0]
+    assert kind == "report"
+    assert title == "[ダミー] 引き継ぎ・日報（12/11 20:00 〜 12/12 08:00）"
+    clock.advance(seconds=10)
+    notifier.tick()
+    assert len(sink.sent) == 1  # 次は 20:00
+
+
+def test_scheduled_report_retries_after_failure(fake):
+    class NoHistory(FakeCollector):
+        fail = True
+
+        def read_alarm_history(self, since, limit):
+            if self.fail:
+                raise CncError("HISTORY_DISABLED")
+            return super().read_alarm_history(since, limit)
+
+    collector = NoHistory()
+    collector.alarms = []
+    notifier, sink, clock = make(collector, report_times=[time(8)])
+    clock.now = T0.replace(hour=8, minute=1)
+    notifier.tick()
+    assert sink.sent == []
+    collector.fail = False
+    clock.advance(minutes=1)
+    notifier.tick()
+    assert len(sink.sent) == 1
+
+
+# ---------------------------------------------------------------------------
+# 送り先
+# ---------------------------------------------------------------------------
+
+
+def test_file_sink(tmp_path):
+    FileSink(tmp_path / "reports").send("alarm_PS0010", "t", "# 本文", T0)
+    files = list((tmp_path / "reports").iterdir())
+    assert [f.name for f in files] == ["20261212_070000_alarm_PS0010.md"]
+    assert files[0].read_text(encoding="utf-8") == "# 本文\n"
+
+
+@pytest.fixture
+def webhook_server():
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers["Content-Length"])
+            received.append(json.loads(self.rfile.read(length)))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/hook", received
+    server.shutdown()
+    server.server_close()
+
+
+def test_webhook_text(webhook_server):
+    url, received = webhook_server
+    WebhookSink(url, "text").send("report", "タイトル", "# タイトル\n本文", T0)
+    assert received == [{"text": "# タイトル\n本文"}]
+
+
+def test_webhook_teams(webhook_server):
+    url, received = webhook_server
+    WebhookSink(url, "teams").send("report", "タイトル", "# タイトル\n本文", T0)
+    card = received[0]["attachments"][0]["content"]
+    assert card["type"] == "AdaptiveCard"
+    assert [b["text"] for b in card["body"]] == ["タイトル", "本文"]
+
+
+def test_webhook_format_validation():
+    with pytest.raises(ValueError):
+        WebhookSink("http://example.invalid", "discord")

@@ -14,10 +14,12 @@ FANUC CNC（CNC GUIDE / 実機）のアラーム・主軸回転数・PMC を読�
 ├── src/
 │   ├── server.py        # MCP サーバのメインファイル（instructions = ツールの使い分けガイド）
 │   ├── prompts.py       # 調査手順の Prompt
+│   ├── notifier.py      # 通知プロセス（アラーム発生時の自動調査・引き継ぎ/日報の定時送信）
 │   ├── tools/
 │   │   ├── __init__.py  # register_tools()（表示名・読み取り専用の注釈を付けて登録）
 │   │   └── cnc.py       # CNC ツール（cnc_read_* / cnc_find_pmc_signal）
-│   ├── cnc/             # 収集ツールとの接続部（HttpCollector / FakeCollector）、参照データ（CSV）
+│   ├── cnc/             # 収集ツールとの接続部（HttpCollector / FakeCollector）、参照データ（CSV）、
+│   │                    # 自動調査・引き継ぎ/日報の集計（analysis.py）
 │   └── utils/
 │       └── logger.py    # ロギング設定（stderr 出力）
 ├── cnc_collector/       # CNC データ収集ツール（別プロセス・32bit Python。履歴の SQLite 記録も担当）
@@ -114,6 +116,8 @@ Fwlib32.dll は 32bit DLL のため、64bit の MCP サーバからは読み込�
 | `cnc_find_pmc_signal` | PMC 信号名検索 | 信号名・説明からアドレスを探す（CNC にはアクセスしない） |
 | `cnc_read_alarm_history` | CNC アラーム履歴 | 過去のアラームの発生・解除（解説付き） |
 | `cnc_read_spindle_history` | CNC 主軸回転数履歴 | 過去の回転数の統計（最小・最大・平均）と最近の記録 |
+| `cnc_investigate_alarms` | CNC アラーム自動調査 | 解説・発生回数（24 時間 / 7 日）・前回の発生・関連 PMC 信号・主軸の様子をまとめ、報告文も返す |
+| `cnc_shift_report` | CNC 引き継ぎ・日報 | 直近 N 時間のアラーム回数・発生時間、主軸の回転割合を集計し、引き継ぎ事項と本文（Markdown）を返す |
 
 結果の `source` が `fake` の場合はダミーデータです。
 結果の `notes` には、回答時にユーザーへ伝えるべき補足（ダミーデータである、アラームがない など）が入ります。
@@ -125,14 +129,15 @@ Copilot Chat では `/` から選べます。
 | Prompt | 表示名 | 手順 |
 |---|---|---|
 | `check_machine_status` | 機械の状態確認 | `cnc_read_status` → 要約 |
-| `investigate_alarms` | アラームの原因調査 | `cnc_read_alarms` → `cnc_read_alarm_history` → 必要なら主軸 → まとめ |
+| `investigate_alarms` | アラームの原因調査 | `cnc_investigate_alarms` → アラームごとにまとめ |
 | `check_pmc_signal` | PMC 信号の状態確認 | `cnc_find_pmc_signal` → `cnc_read_pmc` → ON/OFF |
+| `make_shift_report` | 引き継ぎ・日報の作成 | `cnc_shift_report` → 引き継ぎ事項 |
 
 ### アラーム解説・PMC 信号名（CSV）
 
 | ファイル | 列 | 内容 |
 |---|---|---|
-| `data/alarm_guide.csv` | `code,title,cause,action` | アラームコード（例: PS0010）ごとの内容・原因・対処 |
+| `data/alarm_guide.csv` | `code,title,cause,action,signals` | アラームコード（例: PS0010）ごとの内容・原因・対処。`signals` は自動調査で状態を確認する PMC 信号（`X8.4` や信号名を `;` 区切り。省略可） |
 | `data/pmc_signals.csv` | `address,bit,name,comment` | PMC アドレス（例: X8）とビット（0〜7。空欄ならアドレス全体）ごとの信号名・説明 |
 
 - 入っている行は**記入例**です（【記入例・要確認】と書いてあります）。機械のマニュアルやラダーのシンボル表を見て、正しい内容に書き換えてください。
@@ -147,6 +152,35 @@ Copilot Chat では `/` から選べます。
 - アラームは発生と解除を 1 行で記録します。記録間隔より短いアラームは残らないことがあります。
 - 既定で 30 日を過ぎたデータを削除します（発生中のアラームは消しません）。
 - DB ファイルは `.gitignore` で除外しています。
+
+### 通知プロセス（アラームの自動調査・引き継ぎ/日報）
+
+MCP サーバは質問されたときにしか動かないため、自動で知らせる部分は別プロセス `my-mcp-notifier` にしています。
+収集ツールを一定間隔（`NOTIFY_POLL_INTERVAL`、既定 10 秒）で確認し、次のものを送ります。
+
+- **新しいアラームが出たとき**: 自動調査の報告文。内容は `cnc_investigate_alarms` と同じで、解説、直近 24 時間 / 7 日の発生回数、前回の発生、`signals` 列の PMC 信号の ON / OFF、主軸の様子です。
+  起動時にすでに出ていたアラームは通知しません（`--notify-existing` で通知します）。同じコードは `NOTIFY_COOLDOWN`（既定 300 秒）の間、再通知しません。
+- **`NOTIFY_REPORT_TIMES` の時刻**: 前の時刻からの引き継ぎ・日報。たとえば `08:00,20:00` なら、08:00 に 20:00 からの 12 時間分を送ります。時刻が 1 つなら 24 時間分です。
+
+送り先は次の 2 つです（両方使えます）。
+
+| 送り先 | 設定 | 内容 |
+|---|---|---|
+| ファイル | `NOTIFY_DIR`（既定 `data/reports`、空で無効） | `20261212_101500_alarm_PS0010.md` のような Markdown を保存 |
+| Webhook | `NOTIFY_WEBHOOK_URL`、`NOTIFY_WEBHOOK_FORMAT` | `text` = `{"text": 本文}`（Slack の Incoming Webhook など）/ `teams` = Adaptive Card（Teams の「Webhook 要求を受信したとき」ワークフロー） |
+
+調査と集計は LLM を使わず、収集データと CSV だけで決まった手順で作ります。
+そのため Webhook を設定しなければ、データは PC の外に出ません。
+報告文には、データから分かること（回数・時間・状態）だけを書き、原因の推測は書きません。
+
+```powershell
+uv run my-mcp-notifier                         # 常駐（収集ツールを先に起動しておく）
+uv run my-mcp-notifier --report-now --hours 8  # 引き継ぎ・日報を 1 回作って送り、終了（タスク スケジューラ向け）
+uv run my-mcp-notifier --investigate-now       # 発生中のアラームを 1 回調査して送り、終了
+```
+
+引き継ぎ・日報には収集ツールの履歴（`--db`）が必要です。
+主軸の「回転中の割合」は、収集ツールが CNC を読めた時間（記録がある時間）の中での割合です。
 
 ### 収集ツールの起動
 
@@ -185,6 +219,7 @@ FOCAS2 の DLL は FANUC の配布物なのでリポジトリには含めませ�
 ### 設定
 
 MCP サーバ側（`.env`）: `CNC_COLLECTOR`（`http` / `fake`）、`COLLECTOR_URL`、`COLLECTOR_TIMEOUT`、`ALARM_GUIDE_PATH`、`PMC_SIGNALS_PATH`
+通知プロセス（`.env`）: `NOTIFY_POLL_INTERVAL`、`NOTIFY_COOLDOWN`、`NOTIFY_DIR`、`NOTIFY_WEBHOOK_URL`、`NOTIFY_WEBHOOK_FORMAT`、`NOTIFY_REPORT_TIMES`
 収集ツール側（環境変数またはオプション）: `COLLECTOR_PORT`、`COLLECTOR_BACKEND`、`FOCAS_DLL_PATH`、`CNC_HOST`、`CNC_PORT`、`CNC_TIMEOUT`、`COLLECTOR_DB`、`COLLECTOR_RECORD_INTERVAL`、`COLLECTOR_RETENTION_DAYS`
 
 ## ツールの追加

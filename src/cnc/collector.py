@@ -179,7 +179,8 @@ class FakeCollector:
         ]
         self.spindle_stats: list[SpindleStats] = [
             SpindleStats(name="S1", samples=3, min_rpm=0, max_rpm=1200, avg_rpm=800.0,
-                         first_at="2026-11-30T09:00:00+09:00", last_at="2026-11-30T09:00:20+09:00"),
+                         first_at="2026-11-30T09:00:00+09:00", last_at="2026-11-30T09:00:20+09:00",
+                         running_samples=2, avg_running_rpm=1200.0),
         ]
         self.spindle_samples: list[SpindleSample] = [
             SpindleSample(recorded_at="2026-11-30T09:00:00+09:00", name="S1", actual_rpm=0),

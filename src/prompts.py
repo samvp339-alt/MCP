@@ -41,14 +41,29 @@ def investigate_alarms(
 {target}の原因と対処を調べてください。
 
 手順:
-1. cnc_read_alarms を呼び、{target}のコード・メッセージ・guide を確認する。
-   アラームが発生していなければ、そう伝えて終了する。
-2. cnc_read_alarm_history（hours=24）を呼び、同じコードが直近 24 時間に繰り返していないか確認する。
-3. 主軸に関係しそうなアラーム（SP 系など）なら cnc_read_spindle_speed で主軸の状態も確認する。
-4. アラームごとに次の形でまとめる:
-   - コードとメッセージ
+1. cnc_investigate_alarms（alarm_code="{alarm_code}"）を呼ぶ。
+   count=0 なら notes の内容を伝えて終了する。
+2. アラームごとに次の形でまとめる:
+   - コードとメッセージ、今も発生中か
    - 内容・原因・対処（guide がなければ「解説未登録」と書く）
-   - 直近 24 時間の発生回数
+   - findings（発生回数・前回の発生・関連信号の状態）
+3. 最後に spindle_summary で主軸の様子を 1 行添える。
+   繰り返し発生しているアラームは、その旨を目立つように書く。
+
+{ANSWER_RULES}"""
+
+
+def make_shift_report(
+    hours: Annotated[str, Field(description="直近何時間をまとめるか（例: 8、日報なら 24）")] = "8",
+) -> str:
+    """シフトの引き継ぎ・日報をまとめる。"""
+    return f"""\
+直近 {hours} 時間の引き継ぎ・日報をまとめてください。
+
+手順:
+1. cnc_shift_report（hours={hours}）を呼ぶ。
+2. highlights を引き継ぎ事項として箇条書きで伝える。発生中のアラームがあれば最初に書く。
+3. ユーザーが求めたら report（Markdown の本文）をそのまま渡す。
 
 {ANSWER_RULES}"""
 
@@ -74,6 +89,7 @@ PROMPTS = [
     (check_machine_status, "機械の状態確認"),
     (investigate_alarms, "アラームの原因調査"),
     (check_pmc_signal, "PMC 信号の状態確認"),
+    (make_shift_report, "引き継ぎ・日報の作成"),
 ]
 
 

@@ -127,7 +127,9 @@ class HistoryStore:
         with self._lock:
             stats = self._conn.execute(
                 f"SELECT name, COUNT(*) AS samples, MIN(actual_rpm) AS min_rpm, MAX(actual_rpm) AS max_rpm,"
-                f" ROUND(AVG(actual_rpm), 1) AS avg_rpm, MIN(recorded_at) AS first_at, MAX(recorded_at) AS last_at"
+                f" ROUND(AVG(actual_rpm), 1) AS avg_rpm, MIN(recorded_at) AS first_at, MAX(recorded_at) AS last_at,"
+                f" SUM(actual_rpm <> 0) AS running_samples,"
+                f" ROUND(AVG(CASE WHEN actual_rpm <> 0 THEN actual_rpm END), 1) AS avg_running_rpm"
                 f" FROM spindle_samples WHERE {where} GROUP BY name ORDER BY name",
                 params,
             ).fetchall()

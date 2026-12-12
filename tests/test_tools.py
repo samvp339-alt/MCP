@@ -14,12 +14,15 @@ EXPECTED_TOOLS = {
     "cnc_find_pmc_signal": "PMC 信号名検索",
     "cnc_read_alarm_history": "CNC アラーム履歴",
     "cnc_read_spindle_history": "CNC 主軸回転数履歴",
+    "cnc_investigate_alarms": "CNC アラーム自動調査",
+    "cnc_shift_report": "CNC 引き継ぎ・日報",
 }
 
 EXPECTED_PROMPTS = {
     "check_machine_status": "機械の状態確認",
     "investigate_alarms": "アラームの原因調査",
     "check_pmc_signal": "PMC 信号の状態確認",
+    "make_shift_report": "引き継ぎ・日報の作成",
 }
 
 

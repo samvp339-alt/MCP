@@ -1,7 +1,7 @@
 [project]
 name = "my-mcp-server"
 version = "0.1.0"
-description = "Python製 MCP サーバのひな形"
+description = "FANUC CNC のアラーム・主軸回転数・PMC・履歴を読む MCP サーバ"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -17,6 +17,7 @@ dev = [
 
 [project.scripts]
 my-mcp-server = "src.server:main"
+my-mcp-notifier = "src.notifier:main"
 
 [build-system]
 requires = ["hatchling"]
