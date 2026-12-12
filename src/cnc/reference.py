@@ -18,12 +18,15 @@ import csv
 import io
 import threading
 from pathlib import Path
+from typing import TypeVar
 
 from config.settings import settings
-from src.cnc.models import AlarmGuide, AlarmTypeInfo, PmcAddress, PmcSignal
+from src.cnc.models import Alarm, AlarmGuide, AlarmTypeInfo, PmcAddress, PmcSignal
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+A = TypeVar("A", bound=Alarm)
 
 ALARM_COLUMNS = ("code", "title", "cause", "action")
 PMC_COLUMNS = ("address", "bit", "name", "comment")
@@ -113,7 +116,21 @@ def _parse_alarms(rows: list[dict[str, str]]) -> dict[str, AlarmGuide]:
     return guides
 
 
-def _parse_signals(rows: list[dict[str, str]]) -> list[PmcSignal]:
+class _SignalTable:
+    """PMC 信号名表。アドレスと信号名で引けるように索引を持つ（読み込みのときに 1 回だけ作る）。"""
+
+    def __init__(self, signals: list[PmcSignal]) -> None:
+        self.all = signals
+        self.by_address: dict[str, list[PmcSignal]] = {}
+        self.by_name: dict[str, list[PmcSignal]] = {}
+        # アドレスごとにビット順（アドレス全体の名前が先）
+        for s in sorted(signals, key=lambda s: -1 if s.bit is None else s.bit):
+            self.by_address.setdefault(s.address, []).append(s)
+        for s in signals:
+            self.by_name.setdefault(s.name.lower(), []).append(s)
+
+
+def _parse_signals(rows: list[dict[str, str]]) -> _SignalTable:
     signals: list[PmcSignal] = []
     for i, row in enumerate(rows, start=2):
         address, bit_text, name = row.get("address", ""), row.get("bit", ""), row.get("name", "")
@@ -129,7 +146,7 @@ def _parse_signals(rows: list[dict[str, str]]) -> list[PmcSignal]:
             logger.warning("pmc_signals.csv %d 行目を読み飛ばします: %s", i, e)
             continue
         signals.append(PmcSignal(address=str(adr), bit=bit, name=name, comment=row.get("comment", "")))
-    return signals
+    return _SignalTable(signals)
 
 
 class ReferenceData:
@@ -147,6 +164,13 @@ class ReferenceData:
         """登録されているすべてのアラーム解説（コード → 解説）。"""
         return dict(self._alarms.get())
 
+    def attach_guides(self, alarms: list[A]) -> bool:
+        """アラームの guide に解説を入れる（その場で書き換える）。解説のないものがあれば True。"""
+        guides = self._alarms.get()
+        for a in alarms:
+            a.guide = guides.get(a.code.upper())
+        return any(a.guide is None for a in alarms)
+
     def alarm_type(self, alarm_type: str) -> AlarmTypeInfo | None:
         if self._types is None:
             return None
@@ -154,14 +178,11 @@ class ReferenceData:
 
     def signals_named(self, name: str) -> list[PmcSignal]:
         """信号名が完全に一致するもの（大文字小文字は区別しない）。"""
-        key = name.strip().lower()
-        return [s for s in self._signals.get() if s.name.lower() == key]
+        return list(self._signals.get().by_name.get(name.strip().lower(), []))
 
     def signals_at(self, address: PmcAddress) -> list[PmcSignal]:
         """指定したバイトアドレスに登録された信号（ビット順。アドレス全体の名前が先）。"""
-        key = str(address)
-        found = [s for s in self._signals.get() if s.address == key]
-        return sorted(found, key=lambda s: -1 if s.bit is None else s.bit)
+        return list(self._signals.get().by_address.get(str(address), []))
 
     def search_signals(self, keyword: str, limit: int) -> list[PmcSignal]:
         """信号名・説明・アドレスに keyword を含むもの（大文字小文字は区別しない）。"""
@@ -170,7 +191,7 @@ class ReferenceData:
             return []
         hits = [
             s
-            for s in self._signals.get()
+            for s in self._signals.get().all
             if kw in s.name.lower() or kw in s.comment.lower() or kw in s.label.lower()
         ]
         return hits[:limit]

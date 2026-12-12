@@ -13,7 +13,7 @@ notes に回答時の補足（ダミーデータである、アラームがな�
 """
 
 from datetime import timedelta
-from typing import Annotated, TypeVar
+from typing import Annotated
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
@@ -35,6 +35,7 @@ from src.cnc.models import (
     SpindleHistoryResult,
     SpindleResult,
     StatusResult,
+    to_spindles,
 )
 from src.cnc.reference import get_reference
 from src.tools.runtime import ToolSpec, base_notes, get_collector, run_cnc, set_collector, since_iso
@@ -44,8 +45,6 @@ __all__ = ["CNC_TOOLS", "get_collector", "set_collector"]  # set_collector は�
 
 logger = get_logger(__name__)
 
-A = TypeVar("A", bound=Alarm)
-
 PMC_MAX_COUNT = 100
 
 
@@ -54,28 +53,15 @@ PMC_MAX_COUNT = 100
 # ---------------------------------------------------------------------------
 
 
-def _with_guides(alarms: list[A]) -> tuple[list[A], bool]:
-    """アラームに解説を付ける。解説のないものがあれば 2 つ目が True。"""
-    reference = get_reference()
-    missing = False
-    for a in alarms:
-        a.guide = reference.alarm_guide(a.code)
-        missing = missing or a.guide is None
-    return alarms, missing
-
-
-def _alarm_notes(source: str, alarms: list[Alarm]) -> tuple[list[Alarm], list[str]]:
-    alarms, missing = _with_guides(alarms)
+def _alarm_notes(source: str, alarms: list[Alarm]) -> list[str]:
+    """アラームに解説を付け（その場で書き換える）、回答時の補足を返す。"""
+    missing = get_reference().attach_guides(alarms)
     notes = base_notes(source)
     if not alarms:
         notes.append(NOTE_NO_ALARM)
     elif missing:
         notes.append(NOTE_NO_GUIDE)
-    return alarms, notes
-
-
-def _to_spindles(speeds: list[tuple[str, int]]) -> list[Spindle]:
-    return [Spindle(number=i, name=name, actual_rpm=rpm) for i, (name, rpm) in enumerate(speeds, start=1)]
+    return notes
 
 
 def _summary(alarms: list[Alarm], spindles: list[Spindle]) -> str:
@@ -112,8 +98,8 @@ def cnc_read_status() -> StatusResult:
     PMC 信号は cnc_read_pmc を使う。
     """
     (alarms, speeds), source = run_cnc("cnc_read_status", lambda c: (c.read_alarms(), c.read_spindle_speeds()))
-    alarms, notes = _alarm_notes(source, alarms)
-    spindles = _to_spindles(speeds)
+    notes = _alarm_notes(source, alarms)
+    spindles = to_spindles(speeds)
     return StatusResult(
         source=source,
         summary=_summary(alarms, spindles),
@@ -138,7 +124,7 @@ def cnc_read_alarms() -> AlarmResult:
     漠然と状態を聞かれたときは cnc_read_status を使う。
     """
     alarms, source = run_cnc("cnc_read_alarms", lambda c: c.read_alarms())
-    alarms, notes = _alarm_notes(source, alarms)
+    notes = _alarm_notes(source, alarms)
     return AlarmResult(source=source, count=len(alarms), alarms=alarms, notes=notes)
 
 
@@ -156,7 +142,7 @@ def cnc_read_spindle_speed() -> SpindleResult:
     主軸負荷・送り速度・オーバライドは未対応。
     """
     speeds, source = run_cnc("cnc_read_spindle_speed", lambda c: c.read_spindle_speeds())
-    return SpindleResult(source=source, spindles=_to_spindles(speeds), notes=base_notes(source))
+    return SpindleResult(source=source, spindles=to_spindles(speeds), notes=base_notes(source))
 
 
 def _signals_for(start: PmcAddress, size: int, value: int) -> list[PmcSignal]:
@@ -286,7 +272,7 @@ def cnc_read_alarm_history(
     """
     since = since_iso(timedelta(hours=hours))
     events, source = run_cnc("cnc_read_alarm_history", lambda c: c.read_alarm_history(since, limit))
-    events, missing = _with_guides(events)
+    missing = get_reference().attach_guides(events)
     notes = base_notes(source)
     if not events:
         notes.append(f"直近 {hours} 時間にアラームの記録はありません。")

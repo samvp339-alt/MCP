@@ -34,9 +34,12 @@ def parse_ts(ts: str) -> datetime:
     return dt if dt.tzinfo is not None else dt.astimezone()
 
 
-def fmt_time(ts: str | None) -> str:
-    """報告文用の短い日時（ローカル時刻で 12/12 10:15）。"""
-    return parse_ts(ts).astimezone().strftime("%m/%d %H:%M") if ts else "-"
+def fmt_time(ts: str | datetime | None) -> str:
+    """報告文用の短い日時（ローカル時刻で 12/12 10:15）。ISO 8601 文字列でも datetime でもよい。"""
+    if not ts:
+        return "-"
+    dt = parse_ts(ts) if isinstance(ts, str) else ts
+    return dt.astimezone().strftime("%m/%d %H:%M")
 
 
 def fmt_duration(seconds: int) -> str:

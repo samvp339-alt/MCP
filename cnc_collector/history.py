@@ -83,6 +83,16 @@ def _key(code: str, axis: str | None) -> tuple[str, str]:
     return (code, axis or "")
 
 
+def _period(column: str, since: str, until: str | None) -> tuple[str, list]:
+    """column が since 以降（until があればその前まで）の WHERE 条件とパラメータ（UTC で比べる）。"""
+    where = f"{column} >= ?"
+    params: list = [to_utc(since)]
+    if until:
+        where += f" AND {column} < ?"
+        params.append(to_utc(until))
+    return where, params
+
+
 class HistoryStore:
     """SQLite への記録と検索。スレッドをまたいで呼ばれてもよいようロックで保護する。"""
 
@@ -226,11 +236,8 @@ class HistoryStore:
 
         続き（continued）は新しい発生ではないので数えない。回数の多い順。
         """
-        where = "occurred_at >= ? AND continued = 0"
-        params: list = [to_utc(since)]
-        if until:
-            where += " AND occurred_at < ?"
-            params.append(to_utc(until))
+        where, params = _period("occurred_at", since, until)
+        where += " AND continued = 0"
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT code, MAX(message) AS message, COUNT(*) AS count FROM alarm_events WHERE {where}"
@@ -241,11 +248,7 @@ class HistoryStore:
 
     def spindle_history(self, since: str, name: str | None, limit: int, until: str | None = None) -> dict:
         """since 以降（until があればその前まで）の主軸ごとの統計と、新しいものから limit 件のサンプル（古い順）を返す。"""
-        where = "recorded_at >= ?"
-        params: list = [to_utc(since)]
-        if until:
-            where += " AND recorded_at < ?"
-            params.append(to_utc(until))
+        where, params = _period("recorded_at", since, until)
         if name:
             where += " AND name = ?"
             params.append(name)

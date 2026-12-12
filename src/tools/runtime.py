@@ -9,13 +9,14 @@ FOCAS のハンドルは収集ツール（別プロセス・シングルスレ�
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any, TypeVar
 
 from mcp.server.mcpserver.exceptions import ToolError
 
 from config.settings import settings
 from src.cnc.collector import CncCollector, CncError, create_collector
+from src.cnc.common import iso, now_local
 from src.cnc.models import NOTE_FAKE
 from src.utils.logger import get_logger
 
@@ -64,7 +65,7 @@ def base_notes(source: str | None) -> list[str]:
 
 def since_iso(delta: timedelta) -> str:
     """今から delta 前の ISO 8601 文字列（ローカル時刻）。"""
-    return (datetime.now().astimezone() - delta).isoformat(timespec="seconds")
+    return iso(now_local() - delta)
 
 
 @dataclass(frozen=True)

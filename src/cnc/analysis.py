@@ -40,6 +40,7 @@ from src.cnc.models import (
     Spindle,
     SpindleRunSummary,
     SpindleStats,
+    to_spindles,
 )
 from src.cnc.reference import get_reference
 from src.cnc.trends import detect_trends
@@ -53,17 +54,13 @@ SPINDLE_LOOKBACK_MIN = 10  # 調査で主軸の直前の様子を見る期間
 # ---------------------------------------------------------------------------
 
 
-def _axis_key(a: Alarm) -> tuple[str, str]:
-    return (a.code, a.axis or "")
-
-
-def _alarm_label(a: Alarm) -> str:
-    axis = f"（軸 {a.axis}）" if a.axis else ""
-    return f"{a.code} {a.message}{axis}"
-
-
-def _to_spindles(speeds: list[tuple[str, int]]) -> list[Spindle]:
-    return [Spindle(number=i, name=name, actual_rpm=rpm) for i, (name, rpm) in enumerate(speeds, start=1)]
+def alarm_headline(prefix: str, alarms: list[Alarm]) -> str:
+    """報告の見出し（例: 「アラーム発生: PS0010 IMPROPER G-CODE ほか 1 件」）。alarms は 1 件以上。"""
+    first = alarms[0]
+    title = f"{prefix}: {first.code} {first.message}"
+    if len(alarms) > 1:
+        title += f" ほか {len(alarms) - 1} 件"
+    return title
 
 
 def _at(e: AlarmEvent) -> datetime:
@@ -77,14 +74,16 @@ def event_chain(events: list[AlarmEvent], e: AlarmEvent) -> list[AlarmEvent]:
     返すのは新しい順。最後の要素が本当の発生（見つからなければ continued のまま）。
     """
     chain = [e]
+    if not e.continued:
+        return chain
+    # 同じアラーム（コードと軸）で、読めなくなって区切った記録だけが候補（発生日時の新しい順）
+    candidates = sorted(((_at(x), x) for x in events if x.interrupted and x.key == e.key), key=lambda p: p[0], reverse=True)
     while chain[-1].continued:
-        prev = [
-            x for x in events
-            if _axis_key(x) == _axis_key(e) and x.interrupted and _at(x) < _at(chain[-1])
-        ]
-        if not prev:
+        last = _at(chain[-1])
+        prev = next((x for at, x in candidates if at < last), None)
+        if prev is None:
             break
-        chain.append(max(prev, key=_at))
+        chain.append(prev)
     return chain
 
 
@@ -97,10 +96,18 @@ def observed_seconds(chain: list[AlarmEvent], now: datetime) -> int:
     return int(total)
 
 
-def _with_guide(a: Alarm) -> Alarm:
-    a = a.model_copy()
-    a.guide = get_reference().alarm_guide(a.code)
-    return a
+def _report_header(title: str, source: str) -> list[str]:
+    """報告文の見出しと、ダミーデータの注意。"""
+    lines = [f"# {title}", ""]
+    if source == "fake":
+        lines += ["**ダミーデータです（実機の値ではありません）**", ""]
+    return lines
+
+
+def _report_footer(notes: list[str]) -> list[str]:
+    """報告文の末尾: 本文に出していない補足と、参考情報である旨。"""
+    other = [f"- {n}" for n in notes if n not in (NOTE_FAKE, NOTE_NO_GUIDE)]
+    return [*other, *([""] if other else []), DISCLAIMER]
 
 
 # ---------------------------------------------------------------------------
@@ -179,8 +186,8 @@ def _investigate_one(
     """counts は (直近 7 日間, 直近 24 時間) のコードごとの発生回数（収集ツールが SQL で数えたもの）。
 
     None なら events から数える（events は件数の上限で古いものが欠けることがある）。
+    alarm には解説（guide）を付けておくこと。
     """
-    alarm = _with_guide(alarm)
     inv = AlarmInvestigation(alarm=alarm, active=active)
 
     gap = False  # CNC を読めなかった時間をはさんでいる
@@ -188,7 +195,7 @@ def _investigate_one(
         same = sorted((e for e in events if e.code == alarm.code), key=_at, reverse=True)
         occurrences = [e for e in same if not e.continued]  # 続き（continued）は新しい発生として数えない
         if active:
-            current = next((e for e in same if e.active and _axis_key(e) == _axis_key(alarm)), None)
+            current = next((e for e in same if e.active and e.key == alarm.key), None)
         else:
             current = same[0] if same else None
         unrecorded = 0  # 履歴に発生の記録がない（記録前に出た・7 日より前から続いている）とき 1
@@ -209,7 +216,7 @@ def _investigate_one(
         else:
             day_ago = now - timedelta(hours=24)
             count_7d = len(occurrences)
-            count_24h = sum(1 for e in occurrences if parse_ts(e.occurred_at) >= day_ago)
+            count_24h = sum(1 for e in occurrences if _at(e) >= day_ago)
         inv.count_7d = count_7d + unrecorded
         inv.count_24h = count_24h + unrecorded
 
@@ -254,13 +261,13 @@ def investigate_alarms(collector: CncCollector, code: str = "", now: datetime | 
     notes: list[str] = []
 
     current = collector.read_alarms()
-    spindles = _to_spindles(collector.read_spindle_speeds())
+    spindles = to_spindles(collector.read_spindle_speeds())
     source = collector.source
 
     since = now - timedelta(days=INVESTIGATE_DAYS)
     events: list[AlarmEvent] | None
     try:
-        events = [e for e in collector.read_alarm_history(iso(since), HISTORY_LIMIT) if parse_ts(e.occurred_at) >= since]
+        events = [e for e in collector.read_alarm_history(iso(since), HISTORY_LIMIT) if _at(e) >= since]
     except CncError as e:
         events = None
         notes.append(f"履歴を読めないため、過去の発生状況は調べていません: {e}")
@@ -289,6 +296,7 @@ def investigate_alarms(collector: CncCollector, code: str = "", now: datetime | 
             targets = [(Alarm(**past[0].model_dump(exclude={"occurred_at", "cleared_at", "active", "guide"})), False)]
             notes.append(f"{code} は今は発生していません。直近 {INVESTIGATE_DAYS} 日間の最後の発生を調べました。")
 
+    missing_guide = get_reference().attach_guides([a for a, _ in targets])
     investigations = [_investigate_one(a, active, events, collector, now, counts) for a, active in targets]
 
     if source == "fake":
@@ -297,7 +305,7 @@ def investigate_alarms(collector: CncCollector, code: str = "", now: datetime | 
         notes.append(
             f"{code} は発生しておらず、直近 {INVESTIGATE_DAYS} 日間の履歴にもありません。" if code else NOTE_NO_ALARM
         )
-    if any(i.alarm.guide is None for i in investigations):
+    if missing_guide:
         notes.append(NOTE_NO_GUIDE)
 
     result = InvestigationResult(
@@ -321,16 +329,12 @@ def render_investigation(result: InvestigationResult, title: str | None = None) 
         if not invs:
             title = "アラーム調査: 発生中のアラームはありません"
         else:
-            title = f"アラーム調査: {invs[0].alarm.code} {invs[0].alarm.message}"
-            if len(invs) > 1:
-                title += f" ほか {len(invs) - 1} 件"
-    lines = [f"# {title}", ""]
-    if result.source == "fake":
-        lines += ["**ダミーデータです（実機の値ではありません）**", ""]
+            title = alarm_headline("アラーム調査", [i.alarm for i in invs])
+    lines = _report_header(title, result.source)
     lines += [f"調査日時: {fmt_time(result.investigated_at)}", ""]
     for inv in invs:
         a = inv.alarm
-        lines.append(f"## {_alarm_label(a)}{'' if inv.active else '（解除済み）'}")
+        lines.append(f"## {a.label}{'' if inv.active else '（解除済み）'}")
         if a.guide:
             lines += [f"- 内容: {a.guide.title}", f"- 主な原因: {a.guide.cause}", f"- 対処: {a.guide.action}"]
             if a.guide.steps:
@@ -344,10 +348,7 @@ def render_investigation(result: InvestigationResult, title: str | None = None) 
         lines += [f"- {f}" for f in inv.findings if not f.startswith("解説が未登録")]
         lines.append("")
     lines += ["## 主軸", result.spindle_summary, ""]
-    other = [n for n in result.notes if n != NOTE_FAKE and n != NOTE_NO_GUIDE]
-    if other:
-        lines += [f"- {n}" for n in other] + [""]
-    lines.append(DISCLAIMER)
+    lines += _report_footer(result.notes)
     return "\n".join(lines)
 
 
@@ -379,7 +380,9 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
     start = now - timedelta(hours=hours)
     notes: list[str] = []
 
-    current = [_with_guide(a) for a in collector.read_alarms()]
+    current = collector.read_alarms()
+    reference = get_reference()
+    missing_guide = reference.attach_guides(current)
     raw_events = collector.read_alarm_history(iso(start), HISTORY_LIMIT)
     stats, _ = collector.read_spindle_history(iso(start), None, 1)
     source = collector.source
@@ -404,7 +407,7 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
     for e, s, t in spans:
         item = by_code.get(e.code)
         if item is None:
-            guide = get_reference().alarm_guide(e.code)
+            guide = reference.alarm_guide(e.code)
             item = by_code[e.code] = AlarmSummary(
                 code=e.code, message=e.message, title=guide.title if guide else None,
                 count=0, total_seconds=0, last_at=e.occurred_at, active=False,
@@ -431,15 +434,11 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
 
     # 引き継ぎ事項
     highlights: list[str] = []
-    events_in_spans = [e for e, _, _ in spans]
-    active_since = {_axis_key(e): event_chain(raw_events, e)[-1].occurred_at for e in events_in_spans if e.active}
-    active_seconds = {
-        _axis_key(e): observed_seconds(event_chain(raw_events, e), now) for e in events_in_spans if e.active
-    }
+    active_chains = {e.key: event_chain(raw_events, e) for e, _, _ in spans if e.active}
     for a in current:
-        since = active_since.get(_axis_key(a))
-        cont = f"（{fmt_time(since)} から {fmt_duration(active_seconds[_axis_key(a)])}）" if since else ""
-        highlights.append(f"発生中のアラーム: {_alarm_label(a)}{cont}。")
+        chain = active_chains.get(a.key)
+        cont = f"（{fmt_time(chain[-1].occurred_at)} から {fmt_duration(observed_seconds(chain, now))}）" if chain else ""
+        highlights.append(f"発生中のアラーム: {a.label}{cont}。")
     for item in alarms:
         if item.count >= REPEAT_THRESHOLD:
             highlights.append(f"{item.code} {item.message} が {item.count} 回発生しています（繰り返し発生）。")
@@ -472,7 +471,7 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
 
     if source == "fake":
         notes.insert(0, NOTE_FAKE)
-    if any(a.guide is None for a in current) or any(a.title is None for a in alarms):
+    if missing_guide or any(a.title is None for a in alarms):
         notes.append(NOTE_NO_GUIDE)
 
     report = ShiftReport(
@@ -495,15 +494,13 @@ def make_shift_report(collector: CncCollector, hours: float, now: datetime | Non
 
 def render_shift_report(r: ShiftReport) -> str:
     """集計結果を Markdown の引き継ぎ・日報にする。"""
-    lines = [f"# 引き継ぎ・日報（{fmt_time(r.period_start)} 〜 {fmt_time(r.period_end)}）", ""]
-    if r.source == "fake":
-        lines += ["**ダミーデータです（実機の値ではありません）**", ""]
+    lines = _report_header(f"引き継ぎ・日報（{fmt_time(r.period_start)} 〜 {fmt_time(r.period_end)}）", r.source)
     lines += ["## 引き継ぎ事項"] + [f"- {h}" for h in r.highlights] + [""]
 
     if r.active_alarms:
         lines.append("## 発生中のアラーム")
         for a in r.active_alarms:
-            lines.append(f"- {_alarm_label(a)}")
+            lines.append(f"- {a.label}")
             if a.guide:
                 lines.append(f"  - 対処: {a.guide.action}")
         lines.append("")
@@ -528,9 +525,5 @@ def render_shift_report(r: ShiftReport) -> str:
             lines.append(f"| {s.name} | {ratio} | {s.max_rpm} | {avg} |")
         lines.append("")
 
-    other = [n for n in r.notes if n != NOTE_FAKE and n != NOTE_NO_GUIDE]
-    lines += [f"- {n}" for n in other]
-    if other:
-        lines.append("")
-    lines.append(DISCLAIMER)
+    lines += _report_footer(r.notes)
     return "\n".join(lines)

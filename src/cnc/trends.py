@@ -39,6 +39,7 @@ def _alarm_trends(
     messages = {c.code: c.message for c in [*base_counts, *recent_counts]}  # 直近のメッセージを優先
 
     period = f"直近 {hours:g} 時間"
+    reference = get_reference()
     trends: list[AlarmTrend] = []
     for code in sorted(set(recent) | set(base)):
         n, b = recent.get(code, 0), base.get(code, 0)
@@ -63,7 +64,7 @@ def _alarm_trends(
             text = f"{code} {msg}: 過去 {days} 日間は平均 {avg:.1f} 回出ていましたが、{period}は出ていません。"
         else:
             continue
-        guide = get_reference().alarm_guide(code)
+        guide = reference.alarm_guide(code)
         trends.append(
             AlarmTrend(
                 code=code, message=msg, title=guide.title if guide else None, kind=kind,
@@ -135,14 +136,14 @@ def detect_trends(
     has_baseline = bool(base_stats)
     if not has_baseline:
         notes.append(
-            f"基準期間（{fmt_time(iso(base_start))} 〜 {fmt_time(iso(start))}）の記録がないため、"
+            f"基準期間（{fmt_time(base_start)} 〜 {fmt_time(start)}）の記録がないため、"
             "過去との比較はしていません（繰り返しだけを見ています）。"
         )
     else:
         oldest = min(parse_ts(s.first_at) for s in base_stats)
         if oldest > base_start + timedelta(days=1):
             notes.append(
-                f"記録は {fmt_time(iso(oldest))} からしかないため、基準期間（{baseline_days} 日間）の平均は少なめに出ています。"
+                f"記録は {fmt_time(oldest)} からしかないため、基準期間（{baseline_days} 日間）の平均は少なめに出ています。"
             )
 
     alarms = _alarm_trends(recent_counts, base_counts, windows, hours, baseline_days, has_baseline)

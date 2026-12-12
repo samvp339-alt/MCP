@@ -37,9 +37,10 @@ from typing import Protocol
 from urllib.request import Request, urlopen
 
 from config.settings import settings
-from src.cnc.analysis import investigate_alarms, make_shift_report, render_investigation
+from src.cnc.analysis import alarm_headline, investigate_alarms, make_shift_report, render_investigation
 from src.cnc.common import fmt_duration, fmt_time, iso, now_local
 from src.cnc.collector import CncCollector, CncError, create_collector
+from src.cnc.models import Alarm
 from src.utils.logger import get_logger
 
 logger = get_logger("notifier")
@@ -127,6 +128,12 @@ def _strip_title(body: str) -> str:
     if lines and lines[0].startswith("# "):
         lines = lines[1:]
     return "\n".join(lines).strip()
+
+
+def _alarm_title(alarms: list[Alarm], source: str) -> str:
+    """アラーム通知の件名（ダミーデータなら先頭に [ダミー]）。"""
+    title = alarm_headline("アラーム発生", alarms)
+    return "[ダミー] " + title if source == "fake" else title
 
 
 def make_sinks() -> list[Sink]:
@@ -396,7 +403,7 @@ class Notifier:
         body = "\n".join([
             f"# {title}",
             "",
-            f"- {fmt_time(iso(self._down_since))} から、収集ツールまたは CNC を読めていません。",
+            f"- {fmt_time(self._down_since)} から、収集ツールまたは CNC を読めていません。",
             "- この間、アラームの通知と日報の集計はできません。",
             f"- エラー: {error}",
             "",
@@ -412,7 +419,7 @@ class Notifier:
             body = "\n".join([
                 f"# {title}",
                 "",
-                f"- 読めなかった時間: {fmt_time(iso(self._down_since))} 〜 {fmt_time(iso(now))}（{fmt_duration(seconds)}）",
+                f"- 読めなかった時間: {fmt_time(self._down_since)} 〜 {fmt_time(now)}（{fmt_duration(seconds)}）",
                 "- この間に出て消えたアラームは記録されていません。",
             ])
             self.send("monitor_up", title, body, now)
@@ -436,7 +443,7 @@ class Notifier:
         self._cnc_ok()
         self._track_up(now)
 
-        keys = {(a.code, a.axis or "") for a in alarms}
+        keys = {a.key for a in alarms}
         if self._known is None:  # 起動直後
             self._known = set() if self.notify_existing else keys
             if keys and not self.notify_existing:
@@ -458,36 +465,28 @@ class Notifier:
             logger.exception("アラームの調査に失敗しました。アラームだけを通知します")
             self._send_plain(alarms, new, now)
             return True
-        result.investigations = [i for i in result.investigations if (i.alarm.code, i.alarm.axis or "") in new]
+        result.investigations = [i for i in result.investigations if i.alarm.key in new]
         result.count = len(result.investigations)
         if not result.investigations:  # 調査までの間に解除された
             return False
 
-        first = result.investigations[0].alarm
-        title = f"アラーム発生: {first.code} {first.message}"
-        if result.count > 1:
-            title += f" ほか {result.count - 1} 件"
-        if result.source == "fake":
-            title = "[ダミー] " + title
-        body = render_investigation(result, title=title)
-        self.send(f"alarm_{first.code}", title, body, now)
-        for key in new:
-            self._last_sent[key] = now
+        targets = [i.alarm for i in result.investigations]
+        title = _alarm_title(targets, result.source)
+        self._send_alarm(targets, title, render_investigation(result, title=title), new, now)
         return True
 
-    def _send_plain(self, alarms, new: set[tuple[str, str]], now: datetime) -> None:
+    def _send_plain(self, alarms: list[Alarm], new: set[tuple[str, str]], now: datetime) -> None:
         """調査なしで、新しいアラームのコードとメッセージだけを送る。"""
-        targets = [a for a in alarms if (a.code, a.axis or "") in new]
-        first = targets[0]
-        title = f"アラーム発生: {first.code} {first.message}"
-        if len(targets) > 1:
-            title += f" ほか {len(targets) - 1} 件"
-        if self.collector.source == "fake":
-            title = "[ダミー] " + title
+        targets = [a for a in alarms if a.key in new]
+        title = _alarm_title(targets, self.collector.source)
         lines = [f"# {title}", ""]
-        lines += [f"- {a.code} {a.message}" + (f"（軸 {a.axis}）" if a.axis else "") for a in targets]
+        lines += [f"- {a.label}" for a in targets]
         lines += ["", "※ 自動調査に失敗したため、アラームだけを通知しています（通知プロセスのログを確認してください）。"]
-        self.send(f"alarm_{first.code}", title, "\n".join(lines), now)
+        self._send_alarm(targets, title, "\n".join(lines), new, now)
+
+    def _send_alarm(self, targets: list[Alarm], title: str, body: str, new: set[tuple[str, str]], now: datetime) -> None:
+        """アラームの通知を送り、再通知を抑える時間の起点を記録する。"""
+        self.send(f"alarm_{targets[0].code}", title, body, now)
         for key in new:
             self._last_sent[key] = now
 
@@ -518,9 +517,9 @@ class Notifier:
         scheduled = self._next_report
         if scheduled is None:
             return None
-        when = f"定時（{fmt_time(iso(scheduled))}）の引き継ぎ・日報を、{fmt_time(iso(now))} に遅れて送っています"
+        when = f"定時（{fmt_time(scheduled)}）の引き継ぎ・日報を、{fmt_time(now)} に遅れて送っています"
         if self._missed_report:
-            since = f"前回の送信（{fmt_time(iso(self._last_report_at))}）" if self._last_report_at else "前回の定時"
+            since = f"前回の送信（{fmt_time(self._last_report_at)}）" if self._last_report_at else "前回の定時"
             return f"{when}（通知プロセスが止まっていたため）。期間は{since}からです。"
         if now - scheduled >= timedelta(minutes=LATE_REPORT_MIN):
             return f"{when}（定時に収集ツールから読めなかったため）。期間は遅れた分を含みます。"

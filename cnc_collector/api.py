@@ -70,6 +70,13 @@ def _int_param(query: dict, name: str, default: int | None = None) -> int:
         raise BadRequest(f"パラメータ {name} は整数で指定してください: {value!r}") from None
 
 
+def _limit_param(query: dict, default: int) -> int:
+    limit = _int_param(query, "limit", default)
+    if not 1 <= limit <= HISTORY_MAX_LIMIT:
+        raise BadRequest(f"limit は 1〜{HISTORY_MAX_LIMIT} で指定してください: {limit}")
+    return limit
+
+
 def _since_param(query: dict, name: str = "since", required: bool = True) -> str | None:
     since = _param(query, name)
     if not since:
@@ -259,9 +266,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
     def _history_alarms(self, query: dict) -> dict:
         history = self._require_history()
         since = _since_param(query)
-        limit = _int_param(query, "limit", 50)
-        if not 1 <= limit <= HISTORY_MAX_LIMIT:
-            raise BadRequest(f"limit は 1〜{HISTORY_MAX_LIMIT} で指定してください: {limit}")
+        limit = _limit_param(query, 50)
         return {"source": self.backend.source, "since": since, "events": history.alarm_events(since, limit)}
 
     def _history_alarm_counts(self, query: dict) -> dict:
@@ -273,9 +278,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
     def _history_spindles(self, query: dict) -> dict:
         history = self._require_history()
         since = _since_param(query)
-        limit = _int_param(query, "limit", 120)
-        if not 1 <= limit <= HISTORY_MAX_LIMIT:
-            raise BadRequest(f"limit は 1〜{HISTORY_MAX_LIMIT} で指定してください: {limit}")
+        limit = _limit_param(query, 120)
         name = _param(query, "name") or None
         until = _since_param(query, "until", required=False)
         return {"source": self.backend.source, "since": since, **history.spindle_history(since, name, limit, until)}

@@ -59,6 +59,17 @@ class Alarm(BaseModel):
     axis: str | None = Field(default=None, description="関係する軸の番号（軸に依存しない場合は null）")
     guide: AlarmGuide | None = Field(default=None, description="解説（登録がないアラームは null）")
 
+    @property
+    def key(self) -> tuple[str, str]:
+        """同じアラームかを判定するキー (コード, 軸)。同じコードでも軸が違えば別のアラームとする。"""
+        return (self.code, self.axis or "")
+
+    @property
+    def label(self) -> str:
+        """報告文用の表記（例: OT0506 POSITIVE OVERTRAVEL(SOFT 1)（軸 1））。"""
+        axis = f"（軸 {self.axis}）" if self.axis else ""
+        return f"{self.code} {self.message}{axis}"
+
 
 class AlarmResult(BaseModel):
     """アラーム読み取りの結果。"""
@@ -110,6 +121,11 @@ class Spindle(BaseModel):
     number: int = Field(description="主軸番号（1 始まり）")
     name: str = Field(description="主軸名（S1 など）")
     actual_rpm: int = Field(description="実回転数 [min^-1]。0 なら停止")
+
+
+def to_spindles(speeds: list[tuple[str, int]]) -> list[Spindle]:
+    """収集処理の (主軸名, 実回転数) を、番号付きの Spindle にする。"""
+    return [Spindle(number=i, name=name, actual_rpm=rpm) for i, (name, rpm) in enumerate(speeds, start=1)]
 
 
 class SpindleResult(BaseModel):
